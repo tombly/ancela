@@ -20,13 +20,15 @@ place they live (see the README's "Deploy to Azure").
   `--code` deploys only the code.
 - `cutover.sh`: `status`, `flex` and `container`. Only one side may take messages: both share
   the Service Bus queues, and two taking them would answer two texts at once.
-- `reply_times.sh`: how long each text waited for its reply, from Twilio's timestamps, so it
-  measures either host the same way. Times only, never a message's text.
+- `reply_times.sh`: where each reply's time went, from Twilio taking the text in to the reply
+  being delivered: Twilio's timestamps and segment counts, the webhook and the processor's timing
+  line (`MessageTimings`: queue wait, prepare, model, tools, save, send) from either host's logs,
+  and Flex cold starts. Times and counts only, never a message's text.
 
 ## Running the trial
 
 ```bash
-./flex/reply_times.sh 30            # the container's baseline
+./flex/reply_times.sh 30            # the container's baseline (Twilio's times; its logs have no timing line)
 ./flex/deploy.sh                    # queue functions start off: the app takes no messages
 ./flex/cutover.sh flex              # container queues off, Flex queues on, Twilio to Flex
 ./flex/cutover.sh status

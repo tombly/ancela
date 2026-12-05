@@ -24,13 +24,19 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
         // for durability, and described in a separate vision pass. The description text is what goes
         // into the (string) chat history; the actual image bytes are also attached to THIS turn so
         // the model answers at full fidelity (hybrid). Future turns rely on the stored description.
-        var (historyMessage, images) = await ProcessInboundMediaAsync(message, media, userPhoneNumber, agentPhoneNumber);
+        (string historyMessage, IReadOnlyList<MediaItem> images) inbound;
+        using (MessageTimings.Measure("media"))
+            inbound = await ProcessInboundMediaAsync(message, media, userPhoneNumber, agentPhoneNumber);
+        var (historyMessage, images) = inbound;
 
         var (response, heldNote) = await InvokeModel(historyMessage, images, userPhoneNumber, agentPhoneNumber, user);
-        await _historyService.CreateHistoryEntryAsync(agentPhoneNumber, userPhoneNumber, historyMessage, MessageType.User);
-        // The note goes only into history, never to the user. See HeldActionNote.
-        await _historyService.CreateHistoryEntryAsync(agentPhoneNumber, userPhoneNumber,
-            heldNote is null ? response : $"{response}\n\n{heldNote}", MessageType.Agent);
+        using (MessageTimings.Measure("save"))
+        {
+            await _historyService.CreateHistoryEntryAsync(agentPhoneNumber, userPhoneNumber, historyMessage, MessageType.User);
+            // The note goes only into history, never to the user. See HeldActionNote.
+            await _historyService.CreateHistoryEntryAsync(agentPhoneNumber, userPhoneNumber,
+                heldNote is null ? response : $"{response}\n\n{heldNote}", MessageType.Agent);
+        }
         return response;
     }
 
@@ -167,6 +173,8 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
 
     private async Task<(string Response, string? HeldNote)> InvokeModel(string message, IReadOnlyList<MediaItem> images, string userPhoneNumber, string agentPhoneNumber, UserProfile user)
     {
+        // Reading history and projects and building the kernel, up to the model's first request.
+        var prepare = MessageTimings.Measure("prepare");
         var timeZoneInfo = TimeZoneInfo.FindSystemTimeZoneById(user.TimeZone!);
         var localTime = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, timeZoneInfo);
 
@@ -404,6 +412,7 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
         // For tools that work in the user's local date: an email's Sent line, and get_todos' days
         // until due, which the autonomous profiles set too.
         kernel.Data["userTimeZone"] = user.TimeZone;
+        prepare.Dispose();
         var response = await InvokeKernelAsync(chatHistory, kernel, agentPhoneNumber, userPhoneNumber, grants);
         return (response, HeldActionNote(kernel));
     }
