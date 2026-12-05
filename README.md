@@ -284,18 +284,26 @@ The container image is built on your machine, so Docker must be running. Resourc
 come from `ANCELA_RESOURCE_PREFIX` (step 2) at deploy time; if it isn't set, the deploy
 stops with an error.
 
-**The first deploy** asks for the Azure subscription, resource group and location, and
-for each secret:
+Deployed, the app reads its secrets from a Key Vault (`<prefix>-keyvault`) with its managed
+identity. That is the one place they live in Azure: the container app holds references to the
+vault, not values, and the deploy holds none. `set_vault_secrets.sh` puts them there from your
+user secrets (step 1), without printing them.
+
+**The first deploy** asks for the Azure subscription, resource group and location, and creates
+the vault. It then stops at the function app, whose secrets aren't in the vault yet: put them
+there and deploy again.
 
 ```bash
-aspire deploy
+aspire deploy --project Ancela.AppHost/Ancela.AppHost.csproj
+./set_vault_secrets.sh openai-api-key twilio-account-sid twilio-auth-token twilio-phone-number \
+    owner-phone-number icloud-username icloud-app-password icloud-from-address ynab-access-token \
+    tavily-api-key unifi-api-key remarkable-device-token google-health-client-id \
+    google-health-client-secret google-health-refresh-token owner-totp-secret
+aspire deploy --non-interactive --project Ancela.AppHost/Ancela.AppHost.csproj
 ```
 
-You can pull secret values from user secrets to paste in:
-
-```bash
-cd Ancela.AppHost && dotnet user-secrets list | grep Parameters
-```
+The deploy makes whoever runs it a Key Vault Secrets Officer on the vault, which the script
+needs.
 
 Then grant your Entra principal the Contributor role on Cosmos DB, and create the database
 and containers:
@@ -312,10 +320,21 @@ aspire deploy --non-interactive --project Ancela.AppHost/Ancela.AppHost.csproj
 ```
 
 Don't add `--clear-cache` to a routine deploy. It throws away the cached resource group,
-location and subscription along with the secrets, so the next deploy asks for all of them
-again, and answering differently from the first time points it at something other than
-your live deployment. If you add a new secret parameter, set it in user secrets first; if a
-deploy still needs a value it doesn't have, run it without `--non-interactive` so it can ask.
+location and subscription, so the next deploy asks for them again, and answering differently
+from the first time points it at something other than your live deployment.
+
+**To change a secret** (a new iCloud app-specific password, a rotated key), set it in user
+secrets and copy it to the vault. No deploy is needed: Container Apps picks up the new value
+within 30 minutes and restarts the app.
+
+```bash
+cd Ancela.AppHost && dotnet user-secrets set Parameters:icloud-app-password "..." && cd ..
+./set_vault_secrets.sh icloud-app-password
+```
+
+`./set_vault_secrets.sh --check` compares every secret in the vault with your user secrets by
+fingerprint and says which differ. A new secret is added to the `settings` list in `AppHost.cs`
+and set in the vault by name before the deploy that uses it.
 
 `aspire publish` writes the generated Bicep to `Ancela.AppHost/aspire-output/` for review;
 deploying doesn't need it.
