@@ -33,6 +33,7 @@ Ancela/
 ├── Ancela.Cli/              # Read-only Spectre.Console TUI for auditing Cosmos + TOTP enrollment
 ├── Ancela.McpServer/        # Local stdio MCP server exposing read-only Ancela data to Claude Desktop
 ├── Ancela.ServiceDefaults/  # Shared service configuration (telemetry, health, resilience)
+├── flex/                    # Flex Consumption trial (2026-12): its own Bicep and deploy, beside the container app
 └── Ancela.slnx              # Solution file
 ```
 
@@ -122,6 +123,9 @@ Each plugin pairs a `*Plugin` class (kernel functions) with a client/store/servi
 - `RegistrationPlugin/` - User onboarding (`register_user`).
 - `RemarkablePlugin/` - `send_to_remarkable` (owner-only); renders text to PDF with QuestPDF and uploads via `Remarkable.Api.Client`. Requires `REMARKABLE_DEVICE_TOKEN` (obtained one-time via `rmpair`). `send_email_to_remarkable` (owner-only) sends a whole email by id as an EPUB (`RenderEmailAsEpubAsync`, asking first about linked images; `SendEpubAsync`, the library's `UploadEpubAsync`, from 0.3.0), without passing through the model. `get_recent_emails` has only each body's first 255 characters (`bodyPreview`), so two emails sent with `send_to_remarkable` on 2026-10-18 arrived as a title and one line each.
 - `DiagnosticsPlugin/` - Owner-only, on-demand self-check ("how are you?"): `check_services` probes every external dependency (Cosmos, Service Bus dead-letter queues, Twilio, iCloud mail, calendar and contacts, YNAB, Tavily, Google Health, reMarkable, UniFi); `check_anomalies` scans the audit container and applies deterministic thresholds (`AnomalyEvaluator`) for unknown senders, failed TOTP step-ups, guard denials, high search/SMS/email volume, and tool errors.
+
+### flex/ (Flex Consumption trial)
+From 2026-12, the same Functions app on a Flex Consumption plan, to measure a cold reply's wait and the bill against the container app (V2 step 6); `flex/README.md` has the steps. Aspire can't deploy Functions to Flex, so `main.bicep` and `deploy.sh` are its own deploy path; it uses the container app's managed identity and reads every secret from the Key Vault (its `secrets` list mirrors `settings` in `AppHost.cs`), and logs go to Log Analytics with no Application Insights, which would record tool-built URLs. Both apps share the Service Bus queues, so only one may take messages: `cutover.sh` switches one side's queue functions off (`AzureWebJobs.<name>.Disabled`) before the other's go on, and points Twilio's number at the new side. An `aspire deploy` during the trial switches the container's queue functions back on. `reply_times.sh` measures each reply's wait from Twilio's timestamps (the container's 30 days to 2026-12-05: 32 replies, median 7 s, p90 16 s).
 
 ### Ancela.Cli
 Spectre.Console TUI for auditing the deployed Cosmos data and minting the owner TOTP secret. Commands: `ping`, `list`, `show` (browse containers), `enroll` (generate `OWNER_TOTP_SECRET` + QR), and `chat`.
