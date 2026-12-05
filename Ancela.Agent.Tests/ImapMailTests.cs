@@ -3,7 +3,6 @@ using FluentAssertions;
 using MailKit;
 using MailKit.Search;
 using MimeKit;
-using MailFolder = Ancela.Agent.SemanticKernel.Plugins.ICloudPlugin.MailFolder;
 
 namespace Ancela.Agent.Tests;
 
@@ -16,18 +15,26 @@ namespace Ancela.Agent.Tests;
 public class ImapMailTests
 {
     [Theory]
-    [InlineData(MailFolder.Inbox, 4821u, "inbox-4821")]
-    [InlineData(MailFolder.Sent, 7u, "sent-7")]
-    [InlineData(MailFolder.Deleted, 123456u, "deleted-123456")]
-    public void AnEmailId_IsItsFolderAndUid_AndReadsBack(MailFolder folder, uint uid, string id)
+    [InlineData("inbox", 4821u, "inbox-4821")]
+    [InlineData("sent", 7u, "sent-7")]
+    [InlineData("deleted", 123456u, "deleted-123456")]
+    [InlineData("old-receipts", 12u, "old-receipts-12")]
+    public void AnEmailId_IsItsFolderKeyAndUid_AndReadsBack(string key, uint uid, string id)
     {
-        ImapSearch.EmailId(folder, new UniqueId(uid)).Should().Be(id);
-        ImapSearch.ParseEmailId(id).Should().Be((folder, new UniqueId(uid)));
+        ImapSearch.EmailId(key, new UniqueId(uid)).Should().Be(id);
+        ImapSearch.ParseEmailId(id).Should().Be((key, new UniqueId(uid)));
     }
 
     [Theory]
+    [InlineData("Old Receipts", "old-receipts")]
+    [InlineData("Triage", "triage")]
+    [InlineData("Projects/2026 Taxes", "projects-2026-taxes")]
+    public void AFoldersKey_IsItsNameInLowerCase_WithDashes(string name, string key) =>
+        ImapSearch.FolderKey(name).Should().Be(key);
+
+    [Theory]
     [InlineData("AAMkAGI2NGVhZTVlLTI1OGMtNDI1My1iYWIwLTdmMWVhYWQxMTU0NgBGAAAAAACdSk3UEDsLR6sNDbp2QFHjBwBvGLO2hHOVRqtVXTtlrDGuAAA=")]  // a Graph id
-    [InlineData("junk-12")]     // a folder the tools don't read
+    [InlineData("Old Receipts-12")]   // a name, not a key
     [InlineData("inbox-0")]
     [InlineData("inbox-abc")]
     [InlineData("4821")]
@@ -39,33 +46,51 @@ public class ImapMailTests
     }
 
     [Fact]
-    public void Words_MustEachAppearSomewhere()
+    public void Text_EachWordMustAppearSomewhere_AQuotedPhraseAsItIs()
     {
-        var query = ImapSearch.Query("invoice march");
+        var query = ImapSearch.Query(new EmailSearch { Text = "invoice \"march 2026\"" });
 
         query.Should().BeOfType<BinarySearchQuery>().Which.Term.Should().Be(SearchTerm.And);
-        Texts(query).Should().Equal((SearchTerm.MessageContains, "invoice"), (SearchTerm.MessageContains, "march"));
+        Texts(query).Should().Equal((SearchTerm.MessageContains, "invoice"), (SearchTerm.MessageContains, "march 2026"));
     }
 
     [Fact]
-    public void From_NarrowsAWordToTheSender()
+    public void From_MatchesTheNameInTheEmail_OrAnyOfTheContactsAddresses()
     {
-        Texts(ImapSearch.Query("from:someone@example.com")).Should().Equal((SearchTerm.FromContains, "someone@example.com"));
-    }
-
-    [Fact]
-    public void AQuotedPhrase_IsOneTerm_AndOrTakesEither()
-    {
-        var query = ImapSearch.Query("from:\"Bob Smith\" OR subject:\"weekly report\"");
+        // (Names changed.) The owner's contact Sam Lee writes as "Jordan Lee" (2026-12-05): "from Sam" must find him by address.
+        var query = ImapSearch.Query(new EmailSearch { From = "Sam", FromAddresses = ["jl1984@example.com"] });
 
         query.Should().BeOfType<BinarySearchQuery>().Which.Term.Should().Be(SearchTerm.Or);
-        Texts(query).Should().Equal((SearchTerm.FromContains, "Bob Smith"), (SearchTerm.SubjectContains, "weekly report"));
+        Texts(query).Should().Equal((SearchTerm.FromContains, "Sam"), (SearchTerm.FromContains, "jl1984@example.com"));
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData("AND")]
-    public void NoTerms_MeansEveryEmail(string search) => ImapSearch.Query(search).Should().Be(SearchQuery.All);
+    [Fact]
+    public void EveryPart_Applies()
+    {
+        var query = ImapSearch.Query(new EmailSearch { From = "bob@example.com", Subject = "weekly report", UnreadOnly = true });
+
+        Texts(query).Should().Equal((SearchTerm.FromContains, "bob@example.com"), (SearchTerm.SubjectContains, "weekly report"));
+        Flatten(query).Should().Contain(SearchQuery.NotSeen);
+    }
+
+    [Fact]
+    public void ATimeWindow_IsWidenedToWholeDaysForImap_AndAppliedExactlyAfterwards()
+    {
+        var since = new DateTimeOffset(2026, 12, 5, 13, 5, 0, TimeSpan.FromHours(-8));
+        var search = new EmailSearch { Since = since };
+
+        Flatten(ImapSearch.Query(search)).OfType<DateSearchQuery>().Single().Date.Should().Be(new DateTime(2026, 12, 4));
+        ImapSearch.InWindow(search, since.AddMinutes(1)).Should().BeTrue();
+        ImapSearch.InWindow(search, since.AddMinutes(-1)).Should().BeFalse("an hour ago is a time, not a day");
+    }
+
+    [Fact]
+    public void NothingToNarrow_MeansEveryEmail() =>
+        ImapSearch.Query(new EmailSearch { Text = "  " }).Should().Be(SearchQuery.All);
+
+    private static IEnumerable<SearchQuery> Flatten(SearchQuery query) => query is BinarySearchQuery binary
+        ? Flatten(binary.Left).Concat(Flatten(binary.Right))
+        : [query];
 
     [Fact]
     public void AnHtmlBody_BecomesText_WithoutScriptsOrStyles()

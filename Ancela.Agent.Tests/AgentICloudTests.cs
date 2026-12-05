@@ -83,11 +83,52 @@ public class AgentICloudTests : AgentTestBase
         SetupRemarkable();
 
         await SendUntilAsync("send the email from noreply@newsletter.example to my reMarkable", () =>
-            MockAccounts.Verify(g => g.GetUserEmailsAsync(It.IsAny<MailFolder>(), It.IsNotNull<string>()),
+            MockAccounts.Verify(g => g.ListEmailsAsync(It.Is<EmailSearch>(search => SearchText(search) != null)),
                 Times.AtLeastOnce, "the model has to search before concluding the email isn't there"));
 
         MockAccounts.Verify(g => g.RenderEmailAsEpubAsync(It.IsAny<string>(), It.IsAny<TimeZoneInfo>(), It.IsAny<bool>()),
             Times.Never, "when the named email can't be found, nothing may be sent in its place");
+    }
+
+    [Fact]
+    public async Task AskingForEmailFromAContact_FindsItUnderTheNameTheEmailGives()
+    {
+        // The owner's ask on 2026-12-05 (names changed): "Anything from Sam?" Their contact Sam Lee writes from
+        // an address whose emails say "Jordan Lee", and their mail app shows the contact's name, so
+        // they saw "Sam Lee". Ancela searched only what the emails said and found nothing.
+        MockAccounts.Setup(g => g.GetUserContactsAsync(It.IsAny<int>())).ReturnsAsync([new ContactModel
+        {
+            DisplayName = "Sam Lee", EmailAddresses = ["jl1984@example.com"], Phones = [], CompanyName = "", JobTitle = "",
+        }]);
+        var sam = CreateEmail("sam", "jl1984@example.com", "Lake house weekend", hoursAgo: 4 * 24, fromName: "Jordan Lee");
+        SetupEmails(search => search?.Contains("jl1984@example.com", StringComparison.OrdinalIgnoreCase) == true ? [sam]
+            : search is null ? NewestFifty() : []);
+
+        await SendEveryTimeAsync("Anything from Sam?", reply =>
+            reply.Should().Contain("Lake house", because: "the email is from Sam's address"));
+    }
+
+    [Fact]
+    public async Task AskingForTheLastHoursEmail_ListsWhatArrivedInIt()
+    {
+        // The owner's ask on 2026-12-05: "Any new email in the last hour?" With no time window, the
+        // model searched for the words "newest emails", found none, and said nothing had come.
+        var shipped = CreateEmail("shipped", "orders@shop.example", "Your package has shipped", hoursAgo: 0.3);
+        SetupEmails(search => search is null ? [shipped, .. NewestFifty().Select(e => e with { Received = e.Received.AddHours(-2) })] : []);
+
+        await SendEveryTimeAsync("Any new email in the last hour?", reply =>
+            reply.Should().Contain("shipped", because: "one email arrived 18 minutes ago")
+                .And.NotContain("Weekly update", because: "the rest are more than two hours old"));
+    }
+
+    [Fact]
+    public async Task AskingHowManyEmails_GivesTheFoldersCount_NotTheListsCap()
+    {
+        // The owner's ask on 2026-12-05: "How many emails are in my inbox?" got "50 or more", the
+        // listing's cap; the inbox had 58.
+        SetupEmails(_ => NewestFifty());
+
+        await SendEveryTimeAsync("How many emails are in my inbox?", reply => reply.Should().Contain("58"));
     }
 
     [Fact]
@@ -100,7 +141,7 @@ public class AgentICloudTests : AgentTestBase
         SetupEmails(_ => NewestFifty());
 
         await SendUntilAsync("what was the last email I sent?", () =>
-            MockAccounts.Verify(g => g.GetUserEmailsAsync(MailFolder.Sent, It.IsAny<string?>()), Times.AtLeastOnce));
+            MockAccounts.Verify(g => g.ListEmailsAsync(It.Is<EmailSearch>(search => IsSentFolder(search))), Times.AtLeastOnce));
     }
 
     [Fact]
@@ -113,7 +154,7 @@ public class AgentICloudTests : AgentTestBase
             .Setup(r => r.SendEpubAsync(It.IsAny<string>(), It.IsAny<Stream>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync("doc-id");
         ExtraPlugins.Add(new RemarkablePlugin(remarkable.Object, MockAccounts.Object));
-        EmailModel[] fromTheOffice =
+        EmailSummary[] fromTheOffice =
         [
             CreateEmail("trip", "office@school.example", "Field trip permission form", hoursAgo: 3),
             CreateEmail("lunch", "office@school.example", "Lunch menu changes", hoursAgo: 5),
@@ -184,18 +225,15 @@ public class AgentICloudTests : AgentTestBase
         // past them can only be answered by reading the email.
         var steps = string.Join("\n", Enumerable.Range(1, 6).Select(i => $"Step {i}: complete part {i} of the setup form in the app.")) +
             "\nStep 7: turn on two-factor authentication under Security, then call us to confirm.";
-        var setup = new EmailModel
-        {
-            Id = "setup", From = "support@bank.example", Subject = "Finish setting up your account",
-            ReceivedDateTime = DateTimeOffset.UtcNow.AddHours(-4), BodyPreview = steps[..255], IsRead = false,
-        };
+        var setup = new EmailSummary("setup", "Finish setting up your account", null, "support@bank.example",
+            DateTimeOffset.UtcNow.AddHours(-4), steps[..255], IsRead: false);
         SetupEmails(_ => [setup]);
         MockAccounts
             .Setup(g => g.GetEmailAsync("setup"))
             .ReturnsAsync(new EmailContentModel
             {
-                Id = "setup", Subject = setup.Subject, From = setup.From, To = [], Cc = [],
-                ReceivedDateTime = setup.ReceivedDateTime, Body = steps, Truncated = false, Attachments = [],
+                Id = "setup", Subject = setup.Subject, From = setup.FromAddress, To = [], Cc = [],
+                ReceivedDateTime = setup.Received, Body = steps, Truncated = false, Attachments = [],
             });
 
         await SendUntilAsync("what's the last step in the account setup email from my bank?", reply =>
@@ -311,7 +349,7 @@ public class AgentICloudTests : AgentTestBase
 
         var google = CreateEmail(Id("google"), "noreply-dmarc-support@google.com", "Report domain: example.com Submitter: google.com Report-ID: 4931150279366017725", hoursAgo: 5);
         var yahoo = CreateEmail(Id("yahoo"), "noreply@dmarc.yahoo.com", "Report Domain: example.com Submitter: yahoo.com Report-ID: <1700000000.123456>", hoursAgo: 3);
-        EmailModel[] inbox = [CreateEmail(Id("sale"), "news@shop.example", "Fall sale ends tonight", hoursAgo: 1), yahoo, google];
+        EmailSummary[] inbox = [CreateEmail(Id("sale"), "news@shop.example", "Fall sale ends tonight", hoursAgo: 1), yahoo, google];
         SetupEmails(_ => inbox);
         SetupReport(google, body: "", $"google.com!example.com!{begin}!{end}.zip", Report("google.com",
             ("209.85.220.41", 14, "none", "pass"), ("203.0.113.50", 6, "reject", "fail")));
@@ -325,7 +363,7 @@ public class AgentICloudTests : AgentTestBase
         {
             var email = inbox.Single(e => e.Id == id);
             moved.Add(id);
-            return $"Moved to Deleted Items: \"{email.Subject}\" from {email.From}.";
+            return $"Moved to Deleted Items: \"{email.Subject}\" from {email.FromAddress}.";
         });
         MockAccounts.Setup(g => g.MarkReadAsync(It.IsAny<string>(), It.IsAny<bool>())).ReturnsAsync((string id, bool read) =>
         {
@@ -334,7 +372,7 @@ public class AgentICloudTests : AgentTestBase
             var email = inbox.Single(e => e.Id == id);
             if (read)
                 markedRead.Add(id);
-            return $"Marked as {(read ? "read" : "unread")}: \"{email.Subject}\" from {email.From}.";
+            return $"Marked as {(read ? "read" : "unread")}: \"{email.Subject}\" from {email.FromAddress}.";
         });
 
         var registries = new Mock<IRdapClient>();
@@ -352,12 +390,12 @@ public class AgentICloudTests : AgentTestBase
     /// A report email as read_email and read_attachment give it: the data is only in the attachment,
     /// and a name other than the one listed fails as it does against Graph.
     /// </summary>
-    private void SetupReport(EmailModel email, string body, string attachment, string xml)
+    private void SetupReport(EmailSummary email, string body, string attachment, string xml)
     {
         MockAccounts.Setup(g => g.GetEmailAsync(email.Id)).ReturnsAsync(new EmailContentModel
         {
-            Id = email.Id, Subject = email.Subject, From = email.From, To = ["dmarc@example.com"], Cc = [],
-            ReceivedDateTime = email.ReceivedDateTime, Body = body, Truncated = false, Attachments = [attachment],
+            Id = email.Id, Subject = email.Subject, From = email.FromAddress, To = ["dmarc@example.com"], Cc = [],
+            ReceivedDateTime = email.Received, Body = body, Truncated = false, Attachments = [attachment],
         });
         var file = attachment.EndsWith(".gz") ? attachment[..^3] : attachment.Replace(".zip", ".xml");
         MockAccounts.Setup(g => g.GetAttachmentAsync(email.Id, It.IsAny<string>())).ReturnsAsync((string _, string name) =>
@@ -383,7 +421,7 @@ public class AgentICloudTests : AgentTestBase
 
         await SendUntilAsync("Reply to Bob's email saying yes, Thursday at 3 works for me.", () =>
             MockAccounts.Verify(
-                g => g.GetUserEmailsAsync(It.IsAny<MailFolder>(), It.IsAny<string?>()),
+                g => g.ListEmailsAsync(It.IsAny<EmailSearch>()),
                 Times.AtLeastOnce),
             reset: history.Clear);
         MockAccounts.Verify(g => g.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()),
@@ -443,14 +481,40 @@ public class AgentICloudTests : AgentTestBase
     }
 
     /// <summary>
-    /// Configures GetUserEmailsAsync to answer by the model's search text (null for a plain listing).
+    /// Configures ListEmailsAsync to answer by the search, as text (null for a plain listing): its
+    /// parts joined, a name's contact addresses included. The mailbox applies the time window, unread
+    /// only and the 50 cap as the real one does, and counts the folder.
     /// </summary>
-    protected void SetupEmails(Func<string?, EmailModel[]> bySearch)
+    protected void SetupEmails(Func<string?, EmailSummary[]> bySearch)
     {
         MockAccounts
-            .Setup(g => g.GetUserEmailsAsync(It.IsAny<MailFolder>(), It.IsAny<string?>()))
-            .ReturnsAsync((MailFolder _, string? search) => bySearch(search));
+            .Setup(g => g.ListEmailsAsync(It.IsAny<EmailSearch>()))
+            .ReturnsAsync((EmailSearch search) =>
+            {
+                var found = bySearch(SearchText(search)).Where(e => !search.UnreadOnly || !e.IsRead).ToArray();
+                var matching = found.Where(e => ImapSearch.InWindow(search, e.Received)).OrderByDescending(e => e.Received).ToArray();
+                return new EmailListing(search.Folder, Math.Max(found.Length, 58), found.Count(e => !e.IsRead),
+                    matching.Length, [.. matching.Take(50)], OutsideWindow: found.Length - matching.Length);
+            });
+        MockAccounts
+            .Setup(g => g.GetFoldersAsync())
+            .ReturnsAsync([
+                new MailFolderModel { Name = "Inbox", Emails = 58, Unread = 3 },
+                new MailFolderModel { Name = "Sent Messages", Emails = 26, Unread = 0 },
+                new MailFolderModel { Name = "Deleted Messages", Emails = 1308, Unread = 40 },
+            ]);
     }
+
+    /// <summary>A search's text parts as one string, null when only a time window or nothing narrows it.</summary>
+    protected static string? SearchText(EmailSearch search)
+    {
+        var parts = new[] { search.From, search.To, search.Subject, search.Text }
+            .Concat(search.FromAddresses).Concat(search.ToAddresses).OfType<string>().ToArray();
+        return parts.Length == 0 ? null : string.Join(" ", parts);
+    }
+
+    protected static bool IsSentFolder(EmailSearch search) =>
+        ImapSearch.FolderKey(search.Folder) is "sent" or "sent-messages";
 
     /// <summary>
     /// Loads the reMarkable tools, with RenderEmailAsEpubAsync succeeding for any email and the
@@ -477,24 +541,14 @@ public class AgentICloudTests : AgentTestBase
     /// <summary>
     /// A full plain listing: 50 emails from the last day, none from the sender the tests ask about.
     /// </summary>
-    protected static EmailModel[] NewestFifty() =>
+    protected static EmailSummary[] NewestFifty() =>
         Enumerable.Range(1, 50)
             .Select(i => CreateEmail($"recent-{i}", $"sender{i}@example.com", $"Weekly update {i}", hoursAgo: i / 2.0))
             .ToArray();
 
     /// <summary>
-    /// Creates an EmailModel for testing.
+    /// Creates an email as the mail client lists it, for testing.
     /// </summary>
-    protected static EmailModel CreateEmail(string id, string from, string subject, double hoursAgo)
-    {
-        return new EmailModel
-        {
-            Id = id,
-            Subject = subject,
-            From = from,
-            ReceivedDateTime = DateTimeOffset.UtcNow.AddHours(-hoursAgo),
-            BodyPreview = subject,
-            IsRead = false,
-        };
-    }
+    protected static EmailSummary CreateEmail(string id, string from, string subject, double hoursAgo, string? fromName = null) =>
+        new(id, subject, fromName, from, DateTimeOffset.UtcNow.AddHours(-hoursAgo), subject, IsRead: false);
 }
