@@ -26,7 +26,7 @@ container_url() {
 }
 
 flex_url() {
-    echo "https://$(az functionapp show -g "$group" -n "$flex" --query defaultHostName -o tsv)/api/IncomingSms"
+    echo "https://$(az functionapp show -g "$group" -n "$flex" --query properties.defaultHostName -o tsv)/api/IncomingSms"
 }
 
 # Twilio's credentials and number come from the AppHost's user secrets and are never printed.

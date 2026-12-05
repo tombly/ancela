@@ -16,6 +16,7 @@ param queueFunctionsEnabled bool = false
 param location string = resourceGroup().location
 
 var prefixNoHyphens = replace(prefix, '-', '')
+var appName = '${prefix}-flex'
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: '${prefix}-identity-functionapp'
@@ -99,6 +100,9 @@ var connectionSettings = [
   { name: 'Aspire__Azure__Messaging__ServiceBus__servicebus__FullyQualifiedNamespace', value: serviceBusNamespace }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
   { name: 'AZURE_TOKEN_CREDENTIALS', value: 'ManagedIdentityCredential' }
+  // The URL Twilio signs, set on the number by cutover.sh: rebuilt from the forwarded headers, as
+  // the container app does, it didn't match on Flex (IncomingSms).
+  { name: 'TWILIO_WEBHOOK_URL', value: 'https://${appName}.azurewebsites.net/api/IncomingSms' }
 ]
 
 var secretSettings = [for secret in secrets: {
@@ -125,7 +129,7 @@ resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
 }
 
 resource app 'Microsoft.Web/sites@2024-04-01' = {
-  name: '${prefix}-flex'
+  name: appName
   location: location
   kind: 'functionapp,linux'
   identity: {

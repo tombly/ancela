@@ -30,4 +30,4 @@ dotnet publish Ancela.FunctionApp/Ancela.FunctionApp.csproj -c Release -o "$work
 (cd "$work/publish" && zip -qr "$work/app.zip" .)
 echo "Uploading $(du -h "$work/app.zip" | cut -f1) to $app..."
 az functionapp deployment source config-zip -g "$group" -n "$app" --src "$work/app.zip" --output none
-echo "Deployed. Webhook: https://$(az functionapp show -g "$group" -n "$app" --query defaultHostName -o tsv)/api/IncomingSms"
+echo "Deployed. Webhook: https://$(az functionapp show -g "$group" -n "$app" --query properties.defaultHostName -o tsv)/api/IncomingSms"
