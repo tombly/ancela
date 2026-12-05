@@ -109,27 +109,26 @@ var functionApp = builder.AddAzureFunctionsProject<Projects.Ancela_FunctionApp>(
 if (builder.ExecutionContext.IsPublishMode)
 {
     // Deployed, every value lives in one place, the Key Vault, which the app reads with its
-    // managed identity. TRANSITIONAL: AddSecret copies each value from the deploy cache into the
-    // vault on this deploy; the next commit reads them with GetSecret and drops the parameters.
+    // managed identity (the container app's secrets are references to it, not values). Nothing
+    // here carries a value, so the deploy cache holds none: set_vault_secrets.sh puts them in
+    // the vault from user secrets, and Container Apps picks up a changed one within 30 minutes.
     var vault = builder.AddAzureKeyVault("keyvault")
         .ConfigureInfrastructure(infrastructure =>
         {
-            // Whoever deploys (the owner) may also set secrets, which is how one is changed:
-            // scripts/set-vault-secrets.sh. Aspire fills this parameter with the deploying user.
+            // Whoever deploys (the owner) may also set secrets, which is how one is changed
+            // (set_vault_secrets.sh). Aspire fills this parameter with the deploying user.
             var keyVault = infrastructure.GetProvisionableResources().OfType<KeyVaultService>().Single();
             var deployer = new ProvisioningParameter(AzureBicepResource.KnownParameters.UserPrincipalId, typeof(string));
             infrastructure.Add(deployer);
             infrastructure.Add(keyVault.CreateRoleAssignment(KeyVaultBuiltInRole.KeyVaultSecretsOfficer, RoleManagementPrincipalType.User, deployer));
         });
-    IAzureKeyVaultSecretReference VaultSecret(string name) =>
-        vault.AddSecret($"{name}-secret", name, builder.AddParameter(name, secret: true)).Resource;
     foreach (var (variable, name) in settings)
     {
-        functionApp.WithEnvironment(variable, VaultSecret(name));
+        functionApp.WithEnvironment(variable, vault.GetSecret(name));
     }
     // The OpenAI client (Aspire.OpenAI) reads its key from Aspire:OpenAI:Key when the connection
     // string has none, so the key needn't be written into a connection string.
-    functionApp.WithEnvironment("Aspire__OpenAI__Key", VaultSecret(OpenAiApiKey));
+    functionApp.WithEnvironment("Aspire__OpenAI__Key", vault.GetSecret(OpenAiApiKey));
 }
 else
 {
