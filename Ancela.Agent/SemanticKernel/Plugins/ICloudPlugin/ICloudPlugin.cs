@@ -52,14 +52,178 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
 
     [KernelFunction("get_recent_emails")]
     [Tool(Autonomous = Autonomy.ScheduledTask, Reads = UntrustedSource.MailOrCalendar)]
-    [Description("Retrieves emails from one of the user's mail folders, newest first, at most 50. Reads the inbox unless the user explicitly asks for sent or deleted mail. Without a search the 50 newest may cover only the last day or two, so to find a particular email, pass search.")]
-    public async Task<EmailModel[]> GetRecentEmailsAsync(
-         [Description("Which mail folder to read: Inbox, Sent, or Deleted. Defaults to Inbox.")]
-         MailFolder folder = MailFolder.Inbox,
-         [Description("Finds particular emails anywhere in the folder: a sender's address or name, or words from the subject or body, e.g. 'from:someone@example.com' or 'invoice march'.")]
-         string? search = null)
+    [Description("Lists emails in one of the user's mail folders, newest first, at most 50, with how many the folder holds, "
+        + "how many are unread and how many match. Each option narrows the list and all of them apply together; leave them "
+        + "out for the newest emails. Times are on the user's clock. Shows only each email's first few lines: read_email "
+        + "reads one in full.")]
+    public async Task<EmailListModel> GetRecentEmailsAsync(
+         Kernel kernel,
+         [Description("The folder: Inbox (the default), Sent, Deleted, or another folder list_mail_folders names.")]
+         string folder = "Inbox",
+         [Description("Only emails from this sender: an email address, or a name, which also finds the addresses of the "
+             + "user's contacts with that name (the user's mail app shows a contact's name, not the name in the email).")]
+         string? from = null,
+         [Description("Only emails to this recipient: an address or a name, as for from.")]
+         string? to = null,
+         [Description("Only emails whose subject contains these words.")]
+         string? subject = null,
+         [Description("Only emails containing every one of these words somewhere: subject, body or addresses. A \"quoted phrase\" must appear as it is.")]
+         string? text = null,
+         [Description("Only emails that arrived at or after this time on the user's clock, 'yyyy-MM-ddTHH:mm': an hour "
+             + "before the current time for the last hour, the start of today for today. It is when an email arrived, not "
+             + "what it is about: a report about yesterday may have arrived this morning.")]
+         string? since = null,
+         [Description("Only emails that arrived before this time on the user's clock, 'yyyy-MM-ddTHH:mm'.")]
+         string? before = null,
+         [Description("True for unread emails only.")]
+         bool unreadOnly = false)
     {
-        return await mailClient.GetUserEmailsAsync(folder, search);
+        var timeZone = KernelData.UserTimeZone(kernel);
+        var search = new EmailSearch
+        {
+            Folder = string.IsNullOrWhiteSpace(folder) ? "Inbox" : folder,
+            From = Blank(from),
+            To = Blank(to),
+            Subject = Blank(subject),
+            Text = Blank(text),
+            Since = UserTime(since, timeZone, nameof(since)),
+            Before = UserTime(before, timeZone, nameof(before)),
+            UnreadOnly = unreadOnly,
+        };
+
+        // The contacts name each sender as the user's mail app does, and stand behind a name in from
+        // or to. A name needs them before searching; otherwise they are read alongside the listing.
+        var contactsTask = ContactsAsync();
+        var needContacts = IsName(search.From) || IsName(search.To);
+        var contacts = needContacts ? await contactsTask : default;
+        search = search with
+        {
+            FromAddresses = AddressesOf(search.From, contacts.Found),
+            ToAddresses = AddressesOf(search.To, contacts.Found),
+        };
+        var listing = await mailClient.ListEmailsAsync(search);
+        if (!needContacts)
+            contacts = await contactsTask;
+
+        var byAddress = (contacts.Found ?? [])
+            .SelectMany(c => c.EmailAddresses.Select(a => (Address: a.Trim(), c.DisplayName)))
+            .Where(c => c.Address.Length > 0 && c.DisplayName.Length > 0)
+            .DistinctBy(c => c.Address, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(c => c.Address, c => c.DisplayName, StringComparer.OrdinalIgnoreCase);
+
+        var notes = new List<string>();
+        if (listing.Matching > listing.Emails.Count)
+            notes.Add($"Showing the newest {listing.Emails.Count} of {listing.Matching} matching emails. To reach the others, "
+                + "narrow the list: since, before, from, subject or text.");
+        if (listing.OutsideWindow > 0)
+            notes.Add($"{listing.OutsideWindow} more {(listing.OutsideWindow == 1 ? "email matches" : "emails match")} everything else "
+                + "but arrived outside this time window. since and before are when an email arrived, and an email about a day "
+                + "(a report, a receipt, a reminder) often arrives after it.");
+        if (contacts.Error is not null)
+            notes.Add($"The contacts couldn't be read ({contacts.Error}), so senders are named as the emails name them"
+                + (needContacts ? ", and a name matched only the names in the emails." : "."));
+
+        return new EmailListModel
+        {
+            Folder = listing.Folder,
+            EmailsInFolder = listing.EmailsInFolder,
+            UnreadInFolder = listing.UnreadInFolder,
+            Searched = Describe(search, timeZone),
+            Matching = listing.Matching,
+            Emails = [.. listing.Emails.Select(e => Email(e, byAddress, timeZone))],
+            Note = notes.Count == 0 ? null : string.Join(" ", notes),
+        };
+    }
+
+    [KernelFunction("list_mail_folders")]
+    [Tool(Autonomous = Autonomy.ScheduledTask)]
+    [Description("Lists the user's mail folders, with how many emails each holds and how many are unread.")]
+    public async Task<MailFolderModel[]> ListMailFoldersAsync() => await mailClient.GetFoldersAsync();
+
+    private async Task<(ContactModel[]? Found, string? Error)> ContactsAsync()
+    {
+        try
+        {
+            return (await contactsClient.GetUserContactsAsync(int.MaxValue), null);
+        }
+        catch (Exception ex)
+        {
+            return (null, ex.Message);
+        }
+    }
+
+    private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private static bool IsName(string? party) => party is not null && !party.Contains('@');
+
+    /// <summary>
+    /// The addresses of the contacts a name stands for: each of its words starts a word of the
+    /// contact's name, as Contacts' own search matches ("Sam" and "sam lee" find Sam Lee).
+    /// </summary>
+    public static IReadOnlyList<string> AddressesOf(string? party, ContactModel[]? contacts)
+    {
+        if (!IsName(party) || contacts is null)
+            return [];
+        var words = party!.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return [.. contacts
+            .Where(c => words.All(w => c.DisplayName.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Any(n => n.StartsWith(w, StringComparison.OrdinalIgnoreCase))))
+            .SelectMany(c => c.EmailAddresses)
+            .Select(a => a.Trim())
+            .Where(a => a.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
+
+    /// <summary>
+    /// A time the model gives on the user's clock, 'yyyy-MM-ddTHH:mm'. One with an offset is taken
+    /// as it is; one without is the user's local time, as the Current context shows it.
+    /// </summary>
+    public static DateTimeOffset? UserTime(string? value, TimeZoneInfo timeZone, string name)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var text = value.Trim();
+        if (System.Text.RegularExpressions.Regex.IsMatch(text, @"(Z|[+-]\d\d:?\d\d)$")
+            && DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var exact))
+            return exact;
+        if (DateTime.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var local))
+            return new DateTimeOffset(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), timeZone.GetUtcOffset(DateTime.SpecifyKind(local, DateTimeKind.Unspecified)));
+        throw new ArgumentException($"{name} '{value}' isn't a time. Give it as 'yyyy-MM-ddTHH:mm' on the user's clock.");
+    }
+
+    private static EmailModel Email(EmailSummary email, IReadOnlyDictionary<string, string> contactNames, TimeZoneInfo timeZone)
+    {
+        var contactName = contactNames.GetValueOrDefault(email.FromAddress);
+        var name = contactName ?? email.FromName;
+        return new EmailModel
+        {
+            Id = email.Id,
+            Subject = email.Subject,
+            From = name is null ? email.FromAddress : $"{name} <{email.FromAddress}>",
+            FromNameInEmail = contactName is not null && email.FromName is not null
+                && !string.Equals(contactName, email.FromName, StringComparison.OrdinalIgnoreCase) ? email.FromName : null,
+            Received = TimeZoneInfo.ConvertTime(email.Received, timeZone),
+            BodyPreview = email.Preview,
+            IsRead = email.IsRead,
+        };
+    }
+
+    /// <summary>What the listing was narrowed to, in words, so the model can say what it looked for.</summary>
+    private static string Describe(EmailSearch search, TimeZoneInfo timeZone)
+    {
+        static string Party(string field, string value, IReadOnlyList<string> addresses) => addresses.Count == 0
+            ? $"{field} {value}"
+            : $"{field} {value} (in the email, or a contact's address: {string.Join(", ", addresses)})";
+
+        var parts = new List<string>();
+        if (search.From is not null) parts.Add(Party("from", search.From, search.FromAddresses));
+        if (search.To is not null) parts.Add(Party("to", search.To, search.ToAddresses));
+        if (search.Subject is not null) parts.Add($"subject containing \"{search.Subject}\"");
+        if (search.Text is not null) parts.Add($"containing {search.Text}");
+        if (search.Since is { } since) parts.Add($"since {TimeZoneInfo.ConvertTime(since, timeZone):yyyy-MM-dd HH:mm}");
+        if (search.Before is { } before) parts.Add($"before {TimeZoneInfo.ConvertTime(before, timeZone):yyyy-MM-dd HH:mm}");
+        if (search.UnreadOnly) parts.Add("unread");
+        return parts.Count == 0 ? "everything (the newest emails)" : string.Join("; ", parts);
     }
 
     [KernelFunction("read_email")]

@@ -5,82 +5,77 @@ using MailKit.Search;
 namespace Ancela.Agent.SemanticKernel.Plugins.ICloudPlugin;
 
 /// <summary>
-/// iCloud email ids, and get_recent_emails' search text as IMAP SEARCH. An id is the folder and the
-/// email's IMAP UID, "inbox-4821": a few characters where Graph's are 152, which the model copied
-/// wrong one DMARC run in four (2026-11-04). Only the three folders the tools read can be named, so
-/// an id from anywhere else the model read can't reach another folder.
+/// iCloud email ids, and get_recent_emails' search as IMAP SEARCH. An id is a key for the folder
+/// and the email's IMAP UID, "inbox-4821" or "old-receipts-12": a few characters where Graph's were
+/// 152, which the model copied wrong one DMARC run in four (2026-11-04).
 /// </summary>
-public static class ImapSearch
+public static partial class ImapSearch
 {
-    public static string EmailId(MailFolder folder, UniqueId uid) => $"{Key(folder)}-{uid.Id}";
+    public static string EmailId(string folderKey, UniqueId uid) => $"{folderKey}-{uid.Id}";
 
-    /// <summary>The folder and UID an id names, or an error the model can act on.</summary>
-    public static (MailFolder Folder, UniqueId Uid) ParseEmailId(string emailId)
+    /// <summary>
+    /// A folder's key in ids: inbox, sent and deleted for the three iCloud marks, else its name in
+    /// lower case with anything but letters and digits made a dash ("Old Receipts" is old-receipts).
+    /// </summary>
+    public static string FolderKey(string fullName) => NotKeyChars().Replace(fullName.ToLowerInvariant(), "-").Trim('-');
+
+    /// <summary>The folder key and UID an id names, or an error the model can act on.</summary>
+    public static (string FolderKey, UniqueId Uid) ParseEmailId(string emailId)
     {
-        var dash = emailId.Trim().LastIndexOf('-');
-        if (dash > 0 && Folder(emailId.Trim()[..dash]) is { } folder
-            && uint.TryParse(emailId.Trim()[(dash + 1)..], out var uid) && uid > 0)
-            return (folder, new UniqueId(uid));
+        var id = emailId.Trim();
+        var dash = id.LastIndexOf('-');
+        if (dash > 0 && uint.TryParse(id[(dash + 1)..], out var uid) && uid > 0 && FolderKey(id[..dash]) == id[..dash])
+            return (id[..dash], new UniqueId(uid));
 
         throw new InvalidOperationException(
             $"'{emailId}' isn't an email id from get_recent_emails, which look like inbox-4821. List the emails again and use one of those.");
     }
 
-    private static string Key(MailFolder folder) => folder switch
-    {
-        MailFolder.Inbox => "inbox",
-        MailFolder.Sent => "sent",
-        MailFolder.Deleted => "deleted",
-        _ => throw new ArgumentOutOfRangeException(nameof(folder)),
-    };
+    [GeneratedRegex("[^a-z0-9]+")]
+    private static partial Regex NotKeyChars();
 
-    private static MailFolder? Folder(string key) => key.ToLowerInvariant() switch
-    {
-        "inbox" => MailFolder.Inbox,
-        "sent" => MailFolder.Sent,
-        "deleted" => MailFolder.Deleted,
-        _ => null,
-    };
-
-    // A word or a "quoted phrase", optionally after from:, to:, subject: or body:.
-    private static readonly Regex Term = new(@"(?:(?<field>from|to|subject|body):)?(?:""(?<text>[^""]*)""|(?<text>\S+))",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // A word or a "quoted phrase".
+    [GeneratedRegex(@"""(?<text>[^""]*)""|(?<text>\S+)")]
+    private static partial Regex Word();
 
     /// <summary>
-    /// The model's search text, which get_recent_emails describes as Graph took it ("from:someone@example.com",
-    /// "invoice march"), as IMAP SEARCH: each word must appear somewhere in the email (TEXT: headers and
-    /// body), "from:" and the like narrow one to a field, OR between two terms takes either, and AND is
-    /// the default. Every term is literal text to IMAP, so the search can only find emails, not change any.
+    /// The search as IMAP SEARCH, every part required. A sender or recipient matches the name or
+    /// address in the email, or any of the contact addresses the name stands for. Each word of
+    /// <see cref="EmailSearch.Text"/> must appear somewhere in the email (TEXT: headers and body), a
+    /// "quoted phrase" as it is. IMAP compares only the day of a time, so a time window here is a day
+    /// wider on each side, and <see cref="InWindow"/> applies it exactly. Every term is literal text
+    /// to IMAP, so the search can only find emails, not change any.
     /// </summary>
-    public static SearchQuery Query(string search)
+    public static SearchQuery Query(EmailSearch search)
     {
-        SearchQuery? query = null;
-        var or = false;
-        foreach (Match match in Term.Matches(search))
-        {
-            var text = match.Groups["text"].Value;
-            var keyword = !match.Groups["field"].Success && !match.Value.StartsWith('"');
-            if (keyword && text.Equals("AND", StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (keyword && text.Equals("OR", StringComparison.OrdinalIgnoreCase))
-            {
-                or = query is not null;
-                continue;
-            }
-            if (text.Length == 0)
-                continue;
+        var terms = new List<SearchQuery>();
+        if (Party(search.From, search.FromAddresses, SearchQuery.FromContains) is { } from)
+            terms.Add(from);
+        if (Party(search.To, search.ToAddresses, SearchQuery.ToContains) is { } to)
+            terms.Add(to);
+        if (!string.IsNullOrWhiteSpace(search.Subject))
+            terms.Add(SearchQuery.SubjectContains(search.Subject.Trim()));
+        if (!string.IsNullOrWhiteSpace(search.Text))
+            terms.AddRange(Word().Matches(search.Text).Select(m => m.Groups["text"].Value)
+                .Where(w => w.Length > 0).Select(SearchQuery.MessageContains));
+        if (search.Since is { } since)
+            terms.Add(SearchQuery.DeliveredAfter(since.UtcDateTime.Date.AddDays(-1)));
+        if (search.Before is { } before)
+            terms.Add(SearchQuery.DeliveredBefore(before.UtcDateTime.Date.AddDays(2)));
+        if (search.UnreadOnly)
+            terms.Add(SearchQuery.NotSeen);
 
-            var term = match.Groups["field"].Value.ToLowerInvariant() switch
-            {
-                "from" => SearchQuery.FromContains(text),
-                "to" => SearchQuery.ToContains(text),
-                "subject" => SearchQuery.SubjectContains(text),
-                "body" => SearchQuery.BodyContains(text),
-                _ => SearchQuery.MessageContains(text),
-            };
-            query = query is null ? term : or ? query.Or(term) : query.And(term);
-            or = false;
-        }
-        return query ?? SearchQuery.All;
+        return terms.Count == 0 ? SearchQuery.All : terms.Aggregate((all, term) => all.And(term));
+    }
+
+    /// <summary>Whether an email that arrived at <paramref name="received"/> is in the search's time window, to the second.</summary>
+    public static bool InWindow(EmailSearch search, DateTimeOffset received) =>
+        (search.Since is not { } since || received >= since) && (search.Before is not { } before || received < before);
+
+    private static SearchQuery? Party(string? named, IReadOnlyList<string> addresses, Func<string, SearchQuery> contains)
+    {
+        var values = (string.IsNullOrWhiteSpace(named) ? [] : new[] { named.Trim() })
+            .Concat(addresses).Distinct(StringComparer.OrdinalIgnoreCase).Select(contains).ToList();
+        return values.Count == 0 ? null : values.Aggregate((any, value) => any.Or(value));
     }
 }

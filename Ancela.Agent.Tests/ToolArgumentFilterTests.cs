@@ -1,68 +1,66 @@
 using System.Text.Json;
-using Ancela.Agent.SemanticKernel.Plugins.ICloudPlugin;
 using FluentAssertions;
 using Microsoft.SemanticKernel;
-using Moq;
 
 namespace Ancela.Agent.Tests;
 
 /// <summary>
 /// On the Responses API a tool's arguments reach the kernel as the JSON values the model wrote,
 /// and Semantic Kernel can't convert a JSON string to an enum: from 2026-11-05 every
-/// get_recent_emails call that named its folder failed with "Object of type
-/// 'System.Text.Json.JsonElement' cannot be converted to type '…MailFolder'". Chat completions
+/// get_recent_emails call that named its folder (an enum until 2026-12-05) failed with "Object of
+/// type 'System.Text.Json.JsonElement' cannot be converted to type '…MailFolder'". Chat completions
 /// handed tools strings, which convert to any parameter type; the filter does the same.
 /// </summary>
 public class ToolArgumentFilterTests
 {
     private static JsonElement Json(string json) => JsonDocument.Parse(json).RootElement.Clone();
 
-    private static (Kernel Kernel, Mock<IMailClient> Mail) GraphKernel(bool withFilter)
+    public enum Folder { Inbox, Sent, Deleted }
+
+    // get_recent_emails took its folder as this enum until 2026-12-05; a tool with one stands in.
+    private static (Kernel Kernel, Func<(Folder? Folder, string? Search)> Got) EnumKernel(bool withFilter)
     {
-        var mail = new Mock<IMailClient>();
-        mail.Setup(m => m.GetUserEmailsAsync(It.IsAny<MailFolder>(), It.IsAny<string?>())).ReturnsAsync([]);
-        var plugins = new KernelPluginCollection();
-        plugins.AddFromObject(new ICloudPlugin(Mock.Of<ICalendarClient>(), mail.Object, Mock.Of<IContactsClient>()));
-        var kernel = new Kernel(plugins: plugins);
+        (Folder? Folder, string? Search) got = (null, null);
+        var kernel = new Kernel();
+        kernel.Plugins.AddFromFunctions("Mail", [KernelFunctionFactory.CreateFromMethod(
+            (Folder folder = Folder.Inbox, string? search = null) => { got = (folder, search); }, functionName: "list")]);
         if (withFilter)
             kernel.FunctionInvocationFilters.Add(new ToolArgumentFilter());
-        return (kernel, mail);
+        return (kernel, () => got);
     }
 
     [Fact]
-    public async Task WithoutTheFilter_AJsonFolderFails_AsInProduction()
+    public async Task WithoutTheFilter_AJsonEnumFails_AsInProduction()
     {
-        var (kernel, _) = GraphKernel(withFilter: false);
+        var (kernel, _) = EnumKernel(withFilter: false);
 
-        var call = () => kernel.InvokeAsync("ICloudPlugin", "get_recent_emails",
-            new KernelArguments { ["folder"] = Json("\"Inbox\"") });
+        var call = () => kernel.InvokeAsync("Mail", "list", new KernelArguments { ["folder"] = Json("\"Inbox\"") });
 
-        (await call.Should().ThrowAsync<Exception>()).Which.ToString().Should().Contain("MailFolder");
+        (await call.Should().ThrowAsync<Exception>()).Which.ToString().Should().Contain("Folder");
     }
 
     [Theory]
-    [InlineData("\"Inbox\"", MailFolder.Inbox)]
-    [InlineData("\"Sent\"", MailFolder.Sent)]
-    [InlineData("\"deleted\"", MailFolder.Deleted)]
-    public async Task AJsonFolder_ReachesTheMailClient(string folder, MailFolder expected)
+    [InlineData("\"Inbox\"", Folder.Inbox)]
+    [InlineData("\"Sent\"", Folder.Sent)]
+    [InlineData("\"deleted\"", Folder.Deleted)]
+    public async Task AJsonEnum_ReachesTheTool(string folder, Folder expected)
     {
-        var (kernel, mail) = GraphKernel(withFilter: true);
+        var (kernel, got) = EnumKernel(withFilter: true);
 
-        await kernel.InvokeAsync("ICloudPlugin", "get_recent_emails",
+        await kernel.InvokeAsync("Mail", "list",
             new KernelArguments { ["folder"] = Json(folder), ["search"] = Json("\"invoice march\"") });
 
-        mail.Verify(m => m.GetUserEmailsAsync(expected, "invoice march"), Times.Once);
+        got().Should().Be((expected, "invoice march"));
     }
 
     [Fact]
     public async Task AJsonNull_LeavesTheParameterAtItsDefault()
     {
-        var (kernel, mail) = GraphKernel(withFilter: true);
+        var (kernel, got) = EnumKernel(withFilter: true);
 
-        await kernel.InvokeAsync("ICloudPlugin", "get_recent_emails",
-            new KernelArguments { ["folder"] = Json("null"), ["search"] = Json("null") });
+        await kernel.InvokeAsync("Mail", "list", new KernelArguments { ["folder"] = Json("null"), ["search"] = Json("null") });
 
-        mail.Verify(m => m.GetUserEmailsAsync(MailFolder.Inbox, null), Times.Once);
+        got().Should().Be((Folder.Inbox, null));
     }
 
     [Fact]
