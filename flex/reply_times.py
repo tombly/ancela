@@ -92,6 +92,7 @@ window = f"ago({days + 1}d)"
 flex_rows = law(f"""
     FunctionAppLogs | where TimeGenerated > {window}
     | where FunctionName in ('Functions.IncomingSms', 'Functions.ChatQueueProcessor') or Message startswith 'Starting Host'
+        or Message has ' timings: '
     | where Message startswith 'Executing ' or Message startswith 'Executed ' or Message has ' timings: '
         or Message startswith 'Starting Host'
     | project TimeGenerated, FunctionName, HostInstanceId, Message""")
