@@ -23,9 +23,10 @@ public class SmsFunction(ILogger<SmsFunction> _logger, ServiceBusClient _service
 
             var bodyString = await request.ReadAsStringAsync();
 
-            if (!ValidateRequest(request, bodyString))
+            if (!ValidateRequest(request, bodyString, out var checkedUrl))
             {
-                _logger.LogWarning("Invalid Twilio request signature");
+                // The URL is this app's own address, never anything from the message.
+                _logger.LogWarning("Invalid Twilio request signature for {Url}", checkedUrl);
                 return request.CreateResponse(HttpStatusCode.Forbidden);
             }
 
@@ -77,7 +78,7 @@ public class SmsFunction(ILogger<SmsFunction> _logger, ServiceBusClient _service
         }
     }
 
-    private static bool ValidateRequest(HttpRequestData request, string? bodyString)
+    private static bool ValidateRequest(HttpRequestData request, string? bodyString, out string requestUrl)
     {
         var authToken = Environment.GetEnvironmentVariable("TWILIO_AUTH_TOKEN") ?? throw new Exception("TWILIO_AUTH_TOKEN not set");
 
@@ -88,8 +89,12 @@ public class SmsFunction(ILogger<SmsFunction> _logger, ServiceBusClient _service
             parameters = formValues.AllKeys.ToDictionary(k => k!, k => formValues[k]!);
         }
 
-        // Build the actual request URL using forwarded headers when behind a proxy
-        var requestUrl = GetActualRequestUrl(request);
+        // The URL Twilio signed: the one configured on the number. TWILIO_WEBHOOK_URL names it where
+        // the app can't work it out from the request: on Flex Consumption, rebuilding it from the
+        // forwarded headers gave a URL Twilio hadn't signed (2026-12-05). Otherwise it is rebuilt.
+        requestUrl = Environment.GetEnvironmentVariable("TWILIO_WEBHOOK_URL") is { Length: > 0 } configured
+            ? configured
+            : GetActualRequestUrl(request);
         if (string.IsNullOrEmpty(requestUrl))
             return false;
 

@@ -18,8 +18,11 @@ public class ChatQueueProcessor(
     CorrelationContext _correlation)
 {
     [Function(nameof(ChatQueueProcessor))]
-    public async Task Run([ServiceBusTrigger(ChatQueueMessage.QueueName, Connection = "servicebus")] string body)
+    public async Task Run(
+        [ServiceBusTrigger(ChatQueueMessage.QueueName, Connection = "servicebus")] string body,
+        FunctionContext? context = null)
     {
+        var timings = MessageTimings.Begin();
         var message = JsonSerializer.Deserialize<ChatQueueMessage>(body)
             ?? throw new InvalidOperationException("Failed to deserialize chat queue message.");
 
@@ -47,8 +50,33 @@ public class ChatQueueProcessor(
             return;
         }
 
-        await ReplyAsync(message, reply);
+        using (MessageTimings.Measure("send"))
+            await ReplyAsync(message, reply);
         _logger.LogInformation("Successfully processed message from queue");
+        LogTimings(message.Id, timings, context);
+    }
+
+    /// <summary>
+    /// Where this message's time went, in one line with no text (flex/reply_breakdown.sh reads it):
+    /// how long it waited in the queue, then preparing, the model, the tools, saving and sending.
+    /// "other" is what no part accounts for. A first message in a process that has just started
+    /// is a cold start.
+    /// </summary>
+    private void LogTimings(Guid id, MessageTimings.Record timings, FunctionContext? context)
+    {
+        // The runtime always passes the context; a test calling Run directly needn't.
+        long? queuedMs = context?.BindingContext.BindingData.TryGetValue("EnqueuedTimeUtc", out var enqueued) == true
+            && DateTimeOffset.TryParse(enqueued?.ToString()?.Trim('"'), out var at)
+                ? Math.Max(0, (long)(DateTimeOffset.UtcNow - at).TotalMilliseconds - timings.TotalMs)
+                : null;
+        var processUpS = (long)(DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds;
+        _logger.LogInformation(
+            "Message {Id} timings: queued {QueuedMs} ms, prepare {PrepareMs} ms, model {ModelMs} ms in {ModelRequests} requests, "
+            + "tools {ToolMs} ms in {ToolCalls} calls, save {SaveMs} ms, send {SendMs} ms, other {OtherMs} ms, total {TotalMs} ms; "
+            + "message {MessageInProcess} in a process up {ProcessUpS} s",
+            id, queuedMs, timings.Ms("prepare"), timings.ModelMs, timings.ModelRequests, timings.ToolMs, timings.ToolCalls,
+            timings.Ms("save"), timings.Ms("send"), timings.OtherMs, timings.TotalMs,
+            timings.MessageInProcess, processUpS);
     }
 
     private async Task ReplyAsync(ChatQueueMessage message, string? reply)

@@ -30,7 +30,9 @@ public class AuditFilter(IAuditLog _auditLog, CorrelationContext _correlation, I
         }
         finally
         {
-            var durationMs = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            var elapsed = Stopwatch.GetElapsedTime(start);
+            var durationMs = (long)elapsed.TotalMilliseconds;
+            MessageTimings.Current?.AddToolCall(elapsed);
 
             context.Kernel.Data.TryGetValue("userPhoneNumber", out var userPhone);
             context.Kernel.Data.TryGetValue("agentPhoneNumber", out var agentPhone);
