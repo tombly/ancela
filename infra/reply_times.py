@@ -6,8 +6,9 @@ Each text Ancela answered, lined up from three sources by time:
                   reported the reply delivered, and the reply's segment count
   function logs   when the webhook ran and for how long, and the processor's timing line
                   (MessageTimings): queue wait, prepare, model, tools, save, send, other
-                  Flex: FunctionAppLogs; the container: ContainerAppConsoleLogs_CL, whose times
-                  are batch times, so its webhook start is left out
+                  Flex: FunctionAppLogs; the container app (until 2026-12-06):
+                  ContainerAppConsoleLogs_CL, whose times are batch times, so its
+                  webhook start is left out
   cold starts     a Flex host that started just before the webhook or the processor ran
 The phone's own leg (Send to Twilio) and the last hop (delivered to on screen) are not visible.
 """
