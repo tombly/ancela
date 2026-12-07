@@ -153,6 +153,13 @@ resource workspace 'Microsoft.OperationalInsights/workspaces@2025-02-01' = {
       name: 'PerGB2018'
     }
     retentionInDays: 30
+    // Logs are billed by the gigabyte, so a flood of forged webhook calls (refused, but each
+    // logged) would cost by the day without a cap: about 4 KB a call, 35 GB a day at 100 calls a
+    // second (2026-12-06). Ancela logs 3-4 MB a day; past the cap, logging stops until the next
+    // day (UTC).
+    workspaceCapping: {
+      dailyQuotaGb: json('0.5')
+    }
   }
 }
 

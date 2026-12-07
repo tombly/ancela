@@ -32,6 +32,18 @@ public class LoggingTests
     }
 
     [Fact]
+    public void EachHttpRequest_IsNotLoggedByAspNetCore()
+    {
+        // Eight lines a request, billed per gigabyte in Log Analytics: a flood of forged webhook
+        // calls would cost mostly in these.
+        using var factory = LoggerFactory.Create(logging => logging.AddAncelaLogging());
+
+        factory.CreateLogger("Microsoft.AspNetCore.Hosting.Diagnostics").IsEnabled(LogLevel.Information).Should().BeFalse();
+        factory.CreateLogger("Microsoft.AspNetCore.Routing.EndpointMiddleware").IsEnabled(LogLevel.Information).Should().BeFalse();
+        factory.CreateLogger("Microsoft.AspNetCore.Hosting.Diagnostics").IsEnabled(LogLevel.Warning).Should().BeTrue();
+    }
+
+    [Fact]
     public void AppLogs_StillReachInformation()
     {
         using var factory = LoggerFactory.Create(logging => logging.AddAncelaLogging());
