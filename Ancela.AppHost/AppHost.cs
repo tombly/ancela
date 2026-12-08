@@ -1,23 +1,16 @@
-using Ancela.AppHost;
-using Aspire.Hosting.Azure;
-using Azure.Provisioning;
-using Azure.Provisioning.Authorization;
-using Azure.Provisioning.KeyVault;
-using Azure.Provisioning.ServiceBus;
-using Azure.Provisioning.Storage;
-using Microsoft.Extensions.DependencyInjection;
-
+// Ancela run locally: the Functions app, with emulators for Cosmos, storage and Service Bus, and
+// its settings from user secrets. Deployed, it runs on Azure Functions Flex Consumption, which
+// infra/deploy.sh deploys with infra/main.bicep: Aspire can't deploy Functions to Flex (it deploys
+// them as Container Apps, as it deployed Ancela until 2026-12-06).
 var builder = DistributedApplication.CreateBuilder(args);
-
-builder.Services.Configure<AzureProvisioningOptions>(options =>
+if (builder.ExecutionContext.IsPublishMode)
 {
-    options.ProvisioningBuildOptions.InfrastructureResolvers.Insert(0, new FixedNameInfrastructureResolver());
-});
-
-builder.AddAzureContainerAppEnvironment("env");
+    throw new InvalidOperationException("Ancela deploys with ./infra/deploy.sh, not aspire publish or aspire deploy.");
+}
 
 // The app's secrets and settings: each environment variable and the name it has in user secrets
-// (Parameters:<name>) and in the Key Vault. A deployed app reads them from the vault (below).
+// (Parameters:<name>) and in the Key Vault, where the deployed app reads them (the `secrets` list
+// in infra/main.bicep; keep the two lists together).
 (string Variable, string Name)[] settings =
 [
     ("TWILIO_PHONE_NUMBER", "twilio-phone-number"),
@@ -58,33 +51,10 @@ var cosmosDb = builder.AddAzureCosmosDB("cosmos")
                           container.WithDataExplorer();
                       });
 
-var storage = builder.AddAzureStorage("storage")
-                     .RunAsEmulator()
-                     .ConfigureInfrastructure((infrastructure) =>
-                     {
-                         var storageAccount = infrastructure.GetProvisionableResources()
-                                                            .OfType<StorageAccount>()
-                                                            .FirstOrDefault(r => r.BicepIdentifier == "storage")
-                             ?? throw new InvalidOperationException($"Could not find configured storage account with name 'storage'");
-                         storageAccount.AllowBlobPublicAccess = false;
-                     });
-
+var storage = builder.AddAzureStorage("storage").RunAsEmulator();
 var blobs = storage.AddBlobs("blobs");
 
-var serviceBus = builder.AddAzureServiceBus("servicebus")
-                        .RunAsEmulator()
-                        .ConfigureInfrastructure(infrastructure =>
-                        {
-                            var ns = infrastructure.GetProvisionableResources()
-                                                   .OfType<ServiceBusNamespace>()
-                                                   .FirstOrDefault()
-                                ?? throw new InvalidOperationException($"Could not find configured Service Bus namespace with name 'servicebus'");
-                            ns.Sku = new ServiceBusSku
-                            {
-                                Name = ServiceBusSkuName.Standard,
-                                Tier = ServiceBusSkuTier.Standard,
-                            };
-                        });
+var serviceBus = builder.AddAzureServiceBus("servicebus").RunAsEmulator();
 var remindersQueue = serviceBus.AddServiceBusQueue("reminders");
 var standingRulesQueue = serviceBus.AddServiceBusQueue("standing-rules");
 var scheduledTasksQueue = serviceBus.AddServiceBusQueue("scheduled-tasks");
@@ -95,50 +65,13 @@ var functionApp = builder.AddAzureFunctionsProject<Projects.Ancela_FunctionApp>(
     .WithReference(blobs)
     .WithReference(serviceBus)
     .WithHostStorage(storage)
-    .WithExternalHttpEndpoints()
-    .PublishAsAzureContainerApp((infrastructure, app) =>
-    {
-        // Cap scale-out at one replica so queue bursts can't bill extra replicas. Aspire
-        // already sets minReplicas to 1, keeping a live host for the Service Bus triggers.
-        // One replica is also what makes host.json's maxConcurrentCalls: 1 mean one message at
-        // a time overall (a second replica would take messages alongside the first), and the
-        // out-of-credit breaker in ModelAvailability is in-memory on the same assumption.
-        app.Template.Scale.MaxReplicas = 1;
-    });
+    .WithExternalHttpEndpoints();
 
-if (builder.ExecutionContext.IsPublishMode)
+foreach (var (variable, name) in settings)
 {
-    // Deployed, every value lives in one place, the Key Vault, which the app reads with its
-    // managed identity (the container app's secrets are references to it, not values). Nothing
-    // here carries a value, so the deploy cache holds none: set_vault_secrets.sh puts them in
-    // the vault from user secrets, and Container Apps picks up a changed one within 30 minutes.
-    var vault = builder.AddAzureKeyVault("keyvault")
-        .ConfigureInfrastructure(infrastructure =>
-        {
-            // Whoever deploys (the owner) may also set secrets, which is how one is changed
-            // (set_vault_secrets.sh). Aspire fills this parameter with the deploying user.
-            var keyVault = infrastructure.GetProvisionableResources().OfType<KeyVaultService>().Single();
-            var deployer = new ProvisioningParameter(AzureBicepResource.KnownParameters.UserPrincipalId, typeof(string));
-            infrastructure.Add(deployer);
-            infrastructure.Add(keyVault.CreateRoleAssignment(KeyVaultBuiltInRole.KeyVaultSecretsOfficer, RoleManagementPrincipalType.User, deployer));
-        });
-    foreach (var (variable, name) in settings)
-    {
-        functionApp.WithEnvironment(variable, vault.GetSecret(name));
-    }
-    // The OpenAI client (Aspire.OpenAI) reads its key from Aspire:OpenAI:Key when the connection
-    // string has none, so the key needn't be written into a connection string.
-    functionApp.WithEnvironment("Aspire__OpenAI__Key", vault.GetSecret(OpenAiApiKey));
+    functionApp.WithEnvironment(variable, builder.AddParameter(name, secret: name != "icloud-from-address"));
 }
-else
-{
-    // Run locally, the values come from the AppHost's user secrets (Parameters:<name>).
-    foreach (var (variable, name) in settings)
-    {
-        functionApp.WithEnvironment(variable, builder.AddParameter(name, secret: name != "icloud-from-address"));
-    }
-    var openai = builder.AddOpenAI("openai").WithApiKey(builder.AddParameter(OpenAiApiKey, secret: true));
-    functionApp.WithReference(openai.AddModel("chat", "gpt-6-luna"));
-}
+var openai = builder.AddOpenAI("openai").WithApiKey(builder.AddParameter(OpenAiApiKey, secret: true));
+functionApp.WithReference(openai.AddModel("chat", "gpt-6-luna"));
 
 builder.Build().Run();

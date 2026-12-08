@@ -64,7 +64,7 @@ public class GrantTests
         ownerOnly.Should().BeEquivalentTo(
         [
             // All email: other users never see any of it.
-            "get_recent_emails", "read_email", "read_attachment", "mark_email_read", "trash_email", "send_email",
+            "get_recent_emails", "list_mail_folders", "read_email", "read_attachment", "mark_email_read", "trash_email", "send_email",
             // Every send, and writes to the owner's calendar and tablet.
             "send_sms", "create_calendar_event", "send_to_remarkable", "send_email_to_remarkable",
             // Every change or delete of shared data: a guest can read and add, not remove.

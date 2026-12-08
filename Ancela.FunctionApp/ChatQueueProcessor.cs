@@ -57,7 +57,7 @@ public class ChatQueueProcessor(
     }
 
     /// <summary>
-    /// Where this message's time went, in one line with no text (flex/reply_breakdown.sh reads it):
+    /// Where this message's time went, in one line with no text (infra/reply_times.sh reads it):
     /// how long it waited in the queue, then preparing, the model, the tools, saving and sending.
     /// "other" is what no part accounts for. A first message in a process that has just started
     /// is a cold start.

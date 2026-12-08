@@ -109,7 +109,7 @@ public sealed class ChatCommand(CosmosBrowser _browser) : AsyncCommand<ChatSetti
 
     /// <summary>
     /// The namespace host, in priority order: explicit --servicebus, ANCELA_SERVICEBUS_NAMESPACE,
-    /// then derived from ANCELA_RESOURCE_PREFIX (FixedNameInfrastructureResolver's naming).
+    /// then derived from ANCELA_RESOURCE_PREFIX (infra/main.bicep's naming).
     /// </summary>
     public static string? ResolveServiceBus(string? cliOverride)
     {

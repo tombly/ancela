@@ -2,13 +2,14 @@ namespace Ancela.Agent.SemanticKernel.Plugins.ICloudPlugin;
 
 /// <summary>
 /// The owner's mail, as the email tools use it: iCloud over IMAP and SMTP (<see cref="ImapMailClient"/>).
-/// It reads only the Inbox, Sent and Deleted folders, gives each email an id the other calls take back,
-/// and names the email it changed in the result, since the audit log records results and a move
-/// changes an email's id.
+/// It reads any of the owner's folders, gives each email an id the other calls take back, and names
+/// the email it changed in the result, since the audit log records results and a move changes an
+/// email's id.
 /// </summary>
 public interface IMailClient
 {
-    Task<EmailModel[]> GetUserEmailsAsync(MailFolder folder = MailFolder.Inbox, string? search = null);
+    Task<EmailListing> ListEmailsAsync(EmailSearch search);
+    Task<MailFolderModel[]> GetFoldersAsync();
     Task<EmailContentModel> GetEmailAsync(string messageId);
     Task<AttachmentContentModel> GetAttachmentAsync(string messageId, string attachmentName);
     Task<string> MarkReadAsync(string messageId, bool read);

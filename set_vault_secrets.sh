@@ -7,10 +7,13 @@
 #   ./set_vault_secrets.sh --check
 #
 # Values go from the user secrets file to Azure through a private temporary file and are never
-# printed. Container Apps picks up a changed secret within 30 minutes and restarts the app.
+# printed. The app reads them as Key Vault references, which Azure Functions refetches only every
+# 24 hours or when an app setting changes (a restart isn't enough), so after setting any this
+# changes one, VAULT_SECRETS_SET, which restarts the app with the new values.
 set -euo pipefail
 
-vault="${ANCELA_RESOURCE_PREFIX:?ANCELA_RESOURCE_PREFIX is not set}-keyvault"
+prefix="${ANCELA_RESOURCE_PREFIX:?ANCELA_RESOURCE_PREFIX is not set}"
+vault="$prefix-keyvault"
 cd "$(dirname "$0")"
 
 check=false
@@ -66,7 +69,14 @@ for name in "${names[@]}"; do
     else
         az keyvault secret set --vault-name "$vault" --name "$name" --file "$work/value" --encoding utf-8 --output none
         echo "set: $name"
+        set_any=1
     fi
     rm -f "$work/value"
 done
+
+if ! $check && [[ -n "${set_any:-}" ]]; then
+    az functionapp config appsettings set -g "${ANCELA_RESOURCE_GROUP:?ANCELA_RESOURCE_GROUP is not set}" \
+        -n "$prefix-flex" --settings "VAULT_SECRETS_SET=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --output none
+    echo "$prefix-flex restarted with the new values"
+fi
 exit $failed

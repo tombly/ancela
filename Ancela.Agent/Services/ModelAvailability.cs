@@ -12,8 +12,9 @@ public sealed class ModelOutOfFundsException(Exception? inner = null)
 /// A circuit breaker for the model: once OpenAI reports an empty balance, calls short-circuit
 /// instead of being retried, and the owner is told once — on the transition, not on every failure.
 ///
-/// Held in memory rather than Cosmos. The function app runs at <c>maxReplicas 1</c>, so there is no
-/// second instance to disagree with; a restart simply closes the breaker, and the next failure
+/// Held in memory rather than Cosmos. The function app runs on one instance at most
+/// (infra/main.bicep), so there is no second instance to disagree with; a restart simply closes
+/// the breaker, and the next failure
 /// re-trips it and re-notifies. That costs an occasional extra text and buys no container, no
 /// stored state, and no clock governing how often the owner hears about it.
 ///

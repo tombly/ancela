@@ -45,7 +45,7 @@ From now on, answer like HAL 9000
 
 ## Architecture
 
-Ancela is a cloud-native .NET application orchestrated with [Aspire](https://learn.microsoft.com/dotnet/aspire/).
+Ancela is a .NET application on Azure Functions (Flex Consumption), run locally with [Aspire](https://learn.microsoft.com/dotnet/aspire/).
 
 The message flow:
 
@@ -63,7 +63,7 @@ The message flow:
 
 *The diagram shows the core chat path. Autonomous work (reminders, standing rules, scheduled tasks) runs the same agent off its own Service Bus queues and is described above.*
 
-**Tech stack:** .NET 10 / C# 13 · Aspire (orchestration + Bicep infrastructure-as-code) · Azure Functions (isolated worker) · Azure Cosmos DB · Azure Service Bus · Semantic Kernel + OpenAI · Twilio · iCloud (IMAP, SMTP, CalDAV, CardDAV) · YNAB · reMarkable.
+**Tech stack:** .NET 10 / C# 13 · Aspire (local orchestration) · Bicep · Azure Functions (isolated worker, Flex Consumption) · Azure Key Vault · Azure Cosmos DB · Azure Service Bus · Semantic Kernel + OpenAI · Twilio · iCloud (IMAP, SMTP, CalDAV, CardDAV) · YNAB · reMarkable.
 
 A companion CLI (`Ancela.Cli`) browses the Cosmos containers for auditing, runs owner TOTP enrollment, and lets the owner chat with Ancela from the terminal when SMS can't reach them (`ancela chat`, below).
 
@@ -229,7 +229,8 @@ projects listed in every Chat prompt leave out projects another user created, wh
 ### Prerequisites
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download)
-- [Aspire tooling](https://learn.microsoft.com/dotnet/aspire/fundamentals/setup-tooling) and the Azure CLI for deployment
+- [Aspire tooling](https://learn.microsoft.com/dotnet/aspire/fundamentals/setup-tooling) and Docker, to run locally
+- The Azure CLI, to deploy
 - Accounts/keys: OpenAI, Twilio (with a phone number), iCloud (with an app-specific password and a custom email domain), and (optionally) YNAB
 
 ### 1. Set user secrets
@@ -267,7 +268,7 @@ Two variables control Azure resource naming. Put them in your shell profile (e.g
 
 ```bash
 export ANCELA_RESOURCE_PREFIX=your-unique-prefix   # prefixed onto all Azure resource names
-export ANCELA_RESOURCE_GROUP=your-resource-group   # used by configure_cosmos.sh
+export ANCELA_RESOURCE_GROUP=your-resource-group   # where infra/deploy.sh deploys
 ```
 
 ### 3. Run locally
@@ -280,52 +281,44 @@ The Aspire dashboard launches and shows every service and its endpoints.
 
 ### Deploy to Azure
 
-The container image is built on your machine, so Docker must be running. Resource names
-come from `ANCELA_RESOURCE_PREFIX` (step 2) at deploy time; if it isn't set, the deploy
-stops with an error.
+Ancela runs on Azure Functions on a Flex Consumption plan, which scales to zero between texts.
+`infra/main.bicep` describes every resource, in the resource group `ANCELA_RESOURCE_GROUP` with
+names from `ANCELA_RESOURCE_PREFIX` (step 2), and `infra/deploy.sh` deploys it with your
+`az login`, then the code as a zip. Aspire runs Ancela locally but doesn't deploy it: it can't
+deploy Functions to Flex.
 
-Deployed, the app reads its secrets from a Key Vault (`<prefix>-keyvault`) with its managed
-identity. That is the one place they live in Azure: the container app holds references to the
-vault, not values, and the deploy holds none. `set_vault_secrets.sh` puts them there from your
-user secrets (step 1), without printing them.
+The app reads its secrets from a Key Vault (`<prefix>-keyvault`) with its managed identity. That
+is the one place they live in Azure: the app's settings are references to the vault, and the
+deploy carries no values. `set_vault_secrets.sh` puts them there from your user secrets (step 1),
+without printing them.
 
-**The first deploy** asks for the Azure subscription, resource group and location, and creates
-the vault. It then stops at the function app, whose secrets aren't in the vault yet: put them
-there and deploy again.
+**The first deploy** creates everything, including the empty vault, and makes you a Key Vault
+Secrets Officer on it. Then put the secrets in the vault, create the Cosmos database and
+containers (and grant yourself the Cosmos role the CLI uses), and point your Twilio number's
+"A message comes in" webhook (HTTP POST) at the URL the deploy prints:
 
 ```bash
-aspire deploy --project Ancela.AppHost/Ancela.AppHost.csproj
+az group create -n "$ANCELA_RESOURCE_GROUP" -l westus
+./infra/deploy.sh
 ./set_vault_secrets.sh openai-api-key twilio-account-sid twilio-auth-token twilio-phone-number \
     owner-phone-number icloud-username icloud-app-password icloud-from-address ynab-access-token \
     tavily-api-key unifi-api-key remarkable-device-token google-health-client-id \
     google-health-client-secret google-health-refresh-token owner-totp-secret
-aspire deploy --non-interactive --project Ancela.AppHost/Ancela.AppHost.csproj
+./configure_cosmos.sh
 ```
 
-The deploy makes whoever runs it a Key Vault Secrets Officer on the vault, which the script
-needs.
-
-Then grant your Entra principal the Contributor role on Cosmos DB, and create the database
-and containers:
+**Every deploy after that** is the same command; `--code` deploys only the code, and `--what-if`
+shows what a deploy would change in Azure without changing anything:
 
 ```bash
-ANCELA_RESOURCE_PREFIX=your-unique-prefix ANCELA_RESOURCE_GROUP=your-resource-group ./configure_cosmos.sh
+./infra/deploy.sh --what-if
+./infra/deploy.sh
 ```
-
-**Every deploy after that** reuses those answers, which Aspire caches under
-`~/.aspire/deployments/`, so nothing is asked:
-
-```bash
-aspire deploy --non-interactive --project Ancela.AppHost/Ancela.AppHost.csproj
-```
-
-Don't add `--clear-cache` to a routine deploy. It throws away the cached resource group,
-location and subscription, so the next deploy asks for them again, and answering differently
-from the first time points it at something other than your live deployment.
 
 **To change a secret** (a new iCloud app-specific password, a rotated key), set it in user
-secrets and copy it to the vault. No deploy is needed: Container Apps picks up the new value
-within 30 minutes and restarts the app.
+secrets and copy it to the vault. No deploy is needed: the script then changes an app setting,
+which restarts the app with the new value (Functions otherwise refetches a Key Vault reference
+only every 24 hours, and a restart alone doesn't).
 
 ```bash
 cd Ancela.AppHost && dotnet user-secrets set Parameters:icloud-app-password "..." && cd ..
@@ -333,11 +326,14 @@ cd Ancela.AppHost && dotnet user-secrets set Parameters:icloud-app-password "...
 ```
 
 `./set_vault_secrets.sh --check` compares every secret in the vault with your user secrets by
-fingerprint and says which differ. A new secret is added to the `settings` list in `AppHost.cs`
-and set in the vault by name before the deploy that uses it.
+fingerprint and says which differ. A new secret goes in the `settings` list in `AppHost.cs` and
+the `secrets` list in `infra/main.bicep`, and is set in the vault before the deploy that uses it.
 
-`aspire publish` writes the generated Bicep to `Ancela.AppHost/aspire-output/` for review;
-deploying doesn't need it.
+**Reply times.** The app has at most one instance, so texts are answered one at a time, and none
+kept running, so a text after a quiet spell waits for a cold start: about 15 seconds more, since
+the webhook's host and the queue processor's start in turn (Flex scales each trigger type on its
+own instances). `./infra/reply_times.sh [days]` shows where each reply's time went, from Twilio
+taking the text in to the reply being delivered, with times and counts only.
 
 ### Chat from the terminal
 

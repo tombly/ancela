@@ -8,7 +8,6 @@ using MailKit.Security;
 using Microsoft.Extensions.Configuration;
 using MimeKit;
 using Xunit.Abstractions;
-using MailFolder = Ancela.Agent.SemanticKernel.Plugins.ICloudPlugin.MailFolder;
 
 namespace Ancela.Agent.Tests;
 
@@ -54,21 +53,48 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
     {
         if (await AppendAsync() is not { } client) return;
 
-        var (byBody, waited) = await FindAsync(client, MailFolder.Inbox, $"{_token}body");
+        var (byBody, waited) = await FindAsync(client, new EmailSearch { Text = $"{_token}body" });
         _output.WriteLine($"found by a body word after {waited.TotalSeconds:0} s");
         byBody.Should().ContainSingle(e => e.Subject == Subject);
-        byBody[0].BodyPreview.Should().Contain($"{_token}body", because: "the preview is the start of the body");
+        byBody[0].Preview.Should().Contain($"{_token}body", because: "the preview is the start of the body");
         byBody[0].IsRead.Should().BeFalse();
 
-        (await client.GetUserEmailsAsync(MailFolder.Inbox, "from:ancela-test@example.com")).Should().Contain(e => e.Subject == Subject);
-        (await client.GetUserEmailsAsync(MailFolder.Inbox, null)).Should().Contain(e => e.Subject == Subject, because: "a plain listing has the newest 50");
+        (await client.ListEmailsAsync(new EmailSearch { From = "ancela-test@example.com" })).Emails.Should().Contain(e => e.Subject == Subject);
+        var newest = await client.ListEmailsAsync(new EmailSearch());
+        newest.Emails.Should().Contain(e => e.Subject == Subject, because: "a plain listing has the newest 50");
+        newest.EmailsInFolder.Should().BeGreaterThanOrEqualTo(newest.Matching, because: "it counts the whole folder");
+        newest.UnreadInFolder.Should().BeGreaterThan(0, because: "the test's email is unread");
+
+        (await client.ListEmailsAsync(new EmailSearch { Subject = Subject, Since = DateTimeOffset.UtcNow.AddMinutes(-10) }))
+            .Emails.Should().ContainSingle(because: "it arrived in the last ten minutes");
+        (await client.ListEmailsAsync(new EmailSearch { Subject = Subject, Since = DateTimeOffset.UtcNow.AddMinutes(10) }))
+            .Matching.Should().Be(0, because: "a time window is applied to the minute, not the day");
+    }
+
+    [Fact]
+    public async Task Folders_AreEveryOneTheOwnerHas_WithCounts_AndAnyCanBeListed()
+    {
+        if (_client is null) return;
+
+        var folders = await _client.GetFoldersAsync();
+        _output.WriteLine(string.Join(", ", folders.Select(f => $"{f.Name} {f.Emails}/{f.Unread}")));
+        folders[0].Name.Should().Be("Inbox");
+        folders.Should().Contain(f => f.Name == "Sent Messages").And.Contain(f => f.Name == "Deleted Messages");
+
+        // Every folder lists by the name list_mail_folders gives it, and its ids read back.
+        foreach (var folder in folders)
+        {
+            var listing = await _client.ListEmailsAsync(new EmailSearch { Folder = folder.Name });
+            listing.EmailsInFolder.Should().Be(folder.Emails, because: $"{folder.Name} counts the same either way");
+            listing.Emails.Select(e => ImapSearch.ParseEmailId(e.Id).FolderKey).Distinct().Should().HaveCountLessThanOrEqualTo(1);
+        }
     }
 
     [Fact]
     public async Task ReadEmail_GivesTheWholeBody_AndReadAttachment_TheFile()
     {
         if (await AppendAsync() is not { } client) return;
-        var id = (await FindAsync(client, MailFolder.Inbox, $"subject:\"{Subject}\"")).Emails.Single().Id;
+        var id = (await FindAsync(client, new EmailSearch { Subject = Subject })).Emails.Single().Id;
 
         var email = await client.GetEmailAsync(id);
         email.Body.Should().Contain($"{_token}body").And.Contain("the last line");
@@ -77,7 +103,7 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
         var attachment = await client.GetAttachmentAsync(id, $"notes-{_token}.csv");
         attachment.Files.Should().ContainSingle().Which.Text.Should().Contain("date,amount");
 
-        (await client.GetUserEmailsAsync(MailFolder.Inbox, $"subject:\"{Subject}\"")).Single().IsRead
+        (await client.ListEmailsAsync(new EmailSearch { Subject = Subject })).Emails.Single().IsRead
             .Should().BeFalse(because: "reading an email must not mark it read");
     }
 
@@ -85,15 +111,15 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
     public async Task MarkRead_AndTrash_KeepTheFlag_AndMoveIt()
     {
         if (await AppendAsync() is not { } client) return;
-        var id = (await FindAsync(client, MailFolder.Inbox, $"subject:\"{Subject}\"")).Emails.Single().Id;
+        var id = (await FindAsync(client, new EmailSearch { Subject = Subject })).Emails.Single().Id;
 
         (await client.MarkReadAsync(id, true)).Should().StartWith("Marked as read");
         (await client.MarkReadAsync(id, true)).Should().StartWith("That email is already marked as read");
         (await client.MarkReadAsync(id, false)).Should().StartWith("Marked as unread");
         (await client.MoveToDeletedItemsAsync(id)).Should().StartWith("Moved to Deleted Messages").And.Contain(Subject);
 
-        (await client.GetUserEmailsAsync(MailFolder.Inbox, $"subject:\"{Subject}\"")).Should().BeEmpty();
-        var (deleted, _) = await FindAsync(client, MailFolder.Deleted, $"subject:\"{Subject}\"");
+        (await client.ListEmailsAsync(new EmailSearch { Subject = Subject })).Emails.Should().BeEmpty();
+        var (deleted, _) = await FindAsync(client, new EmailSearch { Folder = "Deleted", Subject = Subject });
         deleted.Should().ContainSingle().Which.IsRead.Should().BeFalse(because: "the move keeps the flag");
         deleted[0].Id.Should().StartWith("deleted-");
     }
@@ -102,7 +128,7 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
     public async Task RenderEmail_PutsItsEmbeddedPictureInTheBook()
     {
         if (await AppendAsync() is not { } client) return;
-        var id = (await FindAsync(client, MailFolder.Inbox, $"subject:\"{Subject}\"")).Emails.Single().Id;
+        var id = (await FindAsync(client, new EmailSearch { Subject = Subject })).Emails.Single().Id;
 
         var book = await client.RenderEmailAsEpubAsync(id, TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles"), includeLinkedImages: false);
 
@@ -126,17 +152,17 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
         var result = await _client.SendEmailAsync(_from, Subject, $"{_token}body sent by ICloudMailLiveTests.");
 
         result.Should().StartWith("Email sent successfully");
-        var (sent, waited) = await FindAsync(_client, MailFolder.Sent, $"subject:\"{Subject}\"");
+        var (sent, waited) = await FindAsync(_client, new EmailSearch { Folder = "Sent", Subject = Subject });
         _output.WriteLine($"Sent copies after {waited.TotalSeconds:0} s: {sent.Length}");
         // The copy delivered to the Inbox shows what iCloud sent, where Sent holds the one Ancela wrote.
         // Sent from and to the owner's domain address, it arrived within the run (2026-11-11); sent to
         // the old account's own iCloud address, it never had.
-        var (delivered, arrived) = await FindAsync(_client, MailFolder.Inbox, $"subject:\"{Subject}\"");
+        var (delivered, arrived) = await FindAsync(_client, new EmailSearch { Subject = Subject });
         _output.WriteLine($"Delivered after {arrived.TotalSeconds:0} s: {delivered.Length}");
-        delivered.Should().ContainSingle().Which.From.Should().Be(_from, because: "Ancela sends only from the owner's domain, never the iCloud address");
+        delivered.Should().ContainSingle().Which.FromAddress.Should().Be(_from, because: "Ancela sends only from the owner's domain, never the iCloud address");
         // iCloud keeps no copy of its own (tried 2026-11-05), so Ancela's is the only one.
-        (await _client.GetUserEmailsAsync(MailFolder.Sent, $"subject:\"{Subject}\"")).Should().ContainSingle(because: "one copy, not iCloud's and Ancela's")
-            .Which.From.Should().Be(_from);
+        (await _client.ListEmailsAsync(new EmailSearch { Folder = "Sent", Subject = Subject })).Emails.Should().ContainSingle(because: "one copy, not iCloud's and Ancela's")
+            .Which.FromAddress.Should().Be(_from);
     }
 
     /// <summary>Puts this test's email in the Inbox, unread: text, a CSV and an embedded picture.</summary>
@@ -169,12 +195,12 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
     }
 
     /// <summary>Searches until the test's email appears: iCloud may index a new email's body after a delay.</summary>
-    private async Task<(EmailModel[] Emails, TimeSpan Waited)> FindAsync(ImapMailClient client, MailFolder folder, string search)
+    private async Task<(EmailSummary[] Emails, TimeSpan Waited)> FindAsync(ImapMailClient client, EmailSearch search)
     {
         var clock = Stopwatch.StartNew();
         while (true)
         {
-            var found = (await client.GetUserEmailsAsync(folder, search)).Where(e => e.Subject == Subject).ToArray();
+            var found = (await client.ListEmailsAsync(search)).Emails.Where(e => e.Subject == Subject).ToArray();
             if (found.Length > 0 || clock.Elapsed > SearchWait)
                 return (found, clock.Elapsed);
             await Task.Delay(TimeSpan.FromSeconds(3));

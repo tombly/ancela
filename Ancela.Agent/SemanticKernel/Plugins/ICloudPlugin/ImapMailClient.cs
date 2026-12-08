@@ -51,39 +51,63 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
 
     // Each folder's UIDVALIDITY when last listed. If iCloud renumbers a folder, an id from before
     // could name another email, so a call with one is refused rather than acting on the wrong email.
-    private readonly Dictionary<MailFolder, uint> _uidValidity = [];
+    private readonly Dictionary<string, uint> _uidValidity = [];
 
-    public Task<EmailModel[]> GetUserEmailsAsync(MailFolder folder = MailFolder.Inbox, string? search = null) =>
-        InFolderAsync(folder, FolderAccess.ReadOnly, listing: true, async mailbox =>
+    public Task<EmailListing> ListEmailsAsync(EmailSearch search) =>
+        InFolderAsync(search.Folder, FolderAccess.ReadOnly, listing: true, async (mailbox, key) =>
         {
-            // A search covers the whole folder, as Graph's does: it is how the model reaches mail
-            // older than the newest EmailResultCap.
-            var query = string.IsNullOrWhiteSpace(search) ? SearchQuery.All : ImapSearch.Query(search);
-            var newest = (await mailbox.SearchAsync(query)).OrderByDescending(u => u.Id).Take(EmailResultCap).ToList();
-            if (newest.Count == 0)
-                return [];
+            var unread = (await mailbox.SearchAsync(SearchQuery.NotSeen)).Count;
+            // A search covers the whole folder: it is how the model reaches mail older than the
+            // newest EmailResultCap. IMAP's dates are whole days, so a time window is applied here.
+            IList<UniqueId> matching = await mailbox.SearchAsync(ImapSearch.Query(search));
+            var outsideWindow = 0;
+            if (search.Since is not null || search.Before is not null)
+            {
+                if (matching.Count > 0)
+                    matching = [.. (await mailbox.FetchAsync(matching, MessageSummaryItems.UniqueId | MessageSummaryItems.InternalDate))
+                        .Where(s => s.InternalDate is { } at && ImapSearch.InWindow(search, at))
+                        .Select(s => s.UniqueId)];
+                // What the window left out, so a window can't hide emails unseen: asked for
+                // yesterday's DMARC reports, the model took them to have arrived yesterday, and
+                // reports about a day arrive the morning after (2026-12-05, in a test).
+                outsideWindow = (await mailbox.SearchAsync(ImapSearch.Query(search with { Since = null, Before = null }))).Count - matching.Count;
+            }
 
-            var summaries = await mailbox.FetchAsync(newest,
-                MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope | MessageSummaryItems.InternalDate
-                | MessageSummaryItems.Flags | MessageSummaryItems.PreviewText);
-            return summaries
+            var newest = matching.OrderByDescending(u => u.Id).Take(EmailResultCap).ToList();
+            var emails = newest.Count == 0 ? [] : (await mailbox.FetchAsync(newest,
+                    MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope | MessageSummaryItems.InternalDate
+                    | MessageSummaryItems.Flags | MessageSummaryItems.PreviewText))
                 .OrderByDescending(s => s.InternalDate)
-                .Select(s => new EmailModel
-                {
-                    Id = ImapSearch.EmailId(folder, s.UniqueId),
-                    Subject = s.Envelope?.Subject ?? string.Empty,
-                    From = s.Envelope?.From.Mailboxes.FirstOrDefault()?.Address ?? string.Empty,
-                    ReceivedDateTime = s.InternalDate ?? DateTimeOffset.MinValue,
-                    BodyPreview = Preview(s.PreviewText),
-                    IsRead = s.Flags?.HasFlag(MessageFlags.Seen) ?? false,
-                })
-                .ToArray();
+                .Select(s => new EmailSummary(
+                    ImapSearch.EmailId(key, s.UniqueId),
+                    s.Envelope?.Subject ?? string.Empty,
+                    s.Envelope?.From.Mailboxes.FirstOrDefault()?.Name is { Length: > 0 } name ? name : null,
+                    s.Envelope?.From.Mailboxes.FirstOrDefault()?.Address ?? string.Empty,
+                    s.InternalDate ?? DateTimeOffset.MinValue,
+                    Preview(s.PreviewText),
+                    s.Flags?.HasFlag(MessageFlags.Seen) ?? false))
+                .ToList();
+            return new EmailListing(DisplayName(mailbox), mailbox.Count, unread, matching.Count, emails, outsideWindow);
+        });
+
+    public Task<MailFolderModel[]> GetFoldersAsync() =>
+        ConnectedAsync(async () =>
+        {
+            _folders = await _imap.GetFoldersAsync(_imap.PersonalNamespaces[0]);
+            var folders = new List<MailFolderModel>();
+            foreach (var folder in _folders.Prepend(_imap.Inbox).DistinctBy(f => f.FullName)
+                .Where(f => !f.Attributes.HasFlag(FolderAttributes.NoSelect) && !f.Attributes.HasFlag(FolderAttributes.NonExistent)))
+            {
+                await folder.StatusAsync(StatusItems.Count | StatusItems.Unread);
+                folders.Add(new MailFolderModel { Name = DisplayName(folder), Emails = folder.Count, Unread = folder.Unread });
+            }
+            return folders.OrderBy(f => f.Name == "Inbox" ? 0 : 1).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase).ToArray();
         });
 
     public Task<EmailContentModel> GetEmailAsync(string messageId)
     {
         var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        return InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async mailbox =>
+        return InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async (mailbox, _) =>
         {
             var summary = await SummaryAsync(mailbox, uid, MessageSummaryItems.InternalDate);
             var message = await mailbox.GetMessageAsync(uid);  // BODY.PEEK: reading doesn't mark it read
@@ -107,7 +131,7 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(attachmentName);
         var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        return InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async mailbox =>
+        return InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async (mailbox, _) =>
         {
             await SummaryAsync(mailbox, uid, MessageSummaryItems.UniqueId);
             var message = await mailbox.GetMessageAsync(uid);
@@ -131,7 +155,7 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
     public Task<string> MarkReadAsync(string messageId, bool read)
     {
         var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        return InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async mailbox =>
+        return InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async (mailbox, _) =>
         {
             var summary = await SummaryAsync(mailbox, uid, MessageSummaryItems.Envelope | MessageSummaryItems.Flags);
             var state = read ? "read" : "unread";
@@ -146,10 +170,10 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
     public Task<string> MoveToDeletedItemsAsync(string messageId)
     {
         var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        return InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async mailbox =>
+        return InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async (mailbox, _) =>
         {
             var summary = await SummaryAsync(mailbox, uid, MessageSummaryItems.Envelope);
-            if (folder == MailFolder.Deleted)
+            if (folder == DeletedKey)
                 return Changed(summary, "That email is already in Deleted Messages");
 
             // Without MOVE, MailKit copies the email, marks it \Deleted and expunges it. Only UIDPLUS
@@ -158,7 +182,7 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
             if (!_imap.Capabilities.HasFlag(ImapCapabilities.Move) && !_imap.Capabilities.HasFlag(ImapCapabilities.UidPlus))
                 throw new InvalidOperationException("iCloud's mail server offers neither MOVE nor UIDPLUS, so an email can't be moved safely.");
 
-            await mailbox.MoveToAsync(uid, await FolderAsync(MailFolder.Deleted));
+            await mailbox.MoveToAsync(uid, (await FolderAsync(DeletedKey)).Folder);
             return Changed(summary, "Moved to Deleted Messages");
         });
     }
@@ -187,15 +211,15 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
         // Graph kept a copy in Sent Items (SaveToSentItems); iCloud's SMTP server keeps none (tried
         // 2026-11-05: exactly this one copy), so it goes into Sent Messages here, read, where
         // get_recent_emails' Sent folder finds it.
-        await InFolderAsync(MailFolder.Sent, FolderAccess.ReadWrite, listing: true,
-            async mailbox => await mailbox.AppendAsync(new AppendRequest(message, MessageFlags.Seen)));
+        await InFolderAsync(SentKey, FolderAccess.ReadWrite, listing: true,
+            async (mailbox, _) => await mailbox.AppendAsync(new AppendRequest(message, MessageFlags.Seen)));
         return $"Email sent successfully to {to.Address}";
     }
 
     public Task<int> GetLinkedImageCountAsync(string messageId)
     {
         var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        return InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async mailbox =>
+        return InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async (mailbox, _) =>
         {
             await SummaryAsync(mailbox, uid, MessageSummaryItems.UniqueId);
             var message = await mailbox.GetMessageAsync(uid);
@@ -211,7 +235,7 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
     public async Task<EmailEpubModel> RenderEmailAsEpubAsync(string messageId, TimeZoneInfo timeZone, bool includeLinkedImages)
     {
         var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        var message = await InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async mailbox =>
+        var message = await InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async (mailbox, _) =>
         {
             await SummaryAsync(mailbox, uid, MessageSummaryItems.UniqueId);
             return await mailbox.GetMessageAsync(uid);
@@ -249,7 +273,7 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
 
     /// <summary>Signs in and selects the Inbox: what check_services reports as "icloud-mail".</summary>
     public Task<int> CheckAsync() =>
-        InFolderAsync(MailFolder.Inbox, FolderAccess.ReadOnly, listing: true, mailbox => Task.FromResult(mailbox.Count));
+        InFolderAsync(InboxKey, FolderAccess.ReadOnly, listing: true, (mailbox, _) => Task.FromResult(mailbox.Count));
 
     /// <summary>The address this client sends from, or why it sends nothing (<see cref="SendingAddress(string?)"/>).</summary>
     public MailboxAddress SendingAddress() => SendingAddress(_from);
@@ -270,11 +294,24 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
     }
 
     /// <summary>
-    /// Runs <paramref name="work"/> in one of the three folders the tools read, signing in first if
-    /// the connection isn't open. iCloud closes an idle connection, so a call that finds it gone
-    /// signs in again and runs once more; a call that changes something either ran or didn't.
+    /// Runs <paramref name="work"/> in a folder, named or keyed as <see cref="FolderAsync"/> takes it,
+    /// handing it the folder's key for ids.
     /// </summary>
-    private async Task<T> InFolderAsync<T>(MailFolder folder, FolderAccess access, bool listing, Func<IMailFolder, Task<T>> work)
+    private Task<T> InFolderAsync<T>(string folder, FolderAccess access, bool listing, Func<IMailFolder, string, Task<T>> work) =>
+        ConnectedAsync(async () =>
+        {
+            var (mailbox, key) = await FolderAsync(folder);
+            await mailbox.OpenAsync(access);
+            CheckIdsStillHold(key, mailbox.UidValidity, listing);
+            return await work(mailbox, key);
+        });
+
+    /// <summary>
+    /// Runs <paramref name="work"/> signed in, one call at a time. iCloud closes an idle connection,
+    /// so a call that finds it gone signs in again and runs once more; a call that changes something
+    /// either ran or didn't.
+    /// </summary>
+    private async Task<T> ConnectedAsync<T>(Func<Task<T>> work)
     {
         await _lock.WaitAsync();
         try
@@ -284,10 +321,7 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
                 try
                 {
                     await SignInAsync();
-                    var mailbox = await FolderAsync(folder);
-                    await mailbox.OpenAsync(access);
-                    CheckIdsStillHold(folder, mailbox.UidValidity, listing);
-                    return await work(mailbox);
+                    return await work();
                 }
                 catch (Exception ex) when (attempt == 1 && ex is ServiceNotConnectedException or IOException or SocketException or ImapProtocolException)
                 {
@@ -321,30 +355,56 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
         }
     }
 
-    /// <summary>A folder by its LIST attribute, which iCloud sets without SPECIAL-USE, else Apple's name for it.</summary>
-    private async Task<IMailFolder> FolderAsync(MailFolder folder)
-    {
-        if (folder == MailFolder.Inbox)
-            return _imap.Inbox;
+    private const string InboxKey = "inbox";
+    private const string SentKey = "sent";
+    private const string DeletedKey = "deleted";
 
-        _folders ??= await _imap.GetFoldersAsync(_imap.PersonalNamespaces[0]);
-        var (attribute, name) = folder == MailFolder.Sent
-            ? (FolderAttributes.Sent, "Sent Messages")
-            : (FolderAttributes.Trash, "Deleted Messages");
-        return _folders.FirstOrDefault(f => f.Attributes.HasFlag(attribute))
-            ?? _folders.FirstOrDefault(f => f.FullName == name)
-            ?? throw new InvalidOperationException($"iCloud has no {name} folder.");
+    /// <summary>
+    /// A folder by its name or its key in ids. Sent Messages and Deleted Messages are found by their
+    /// LIST attributes, which iCloud sets without SPECIAL-USE, else by Apple's names for them, and
+    /// keyed sent and deleted; "Sent", "Deleted" and "Trash" name them too.
+    /// </summary>
+    private async Task<(IMailFolder Folder, string Key)> FolderAsync(string folder)
+    {
+        var key = ImapSearch.FolderKey(folder) switch
+        {
+            "sent-messages" => SentKey,
+            "deleted-messages" or "trash" => DeletedKey,
+            var other => other,
+        };
+        if (key == InboxKey)
+            return (_imap.Inbox, InboxKey);
+
+        for (var refreshed = false; ; refreshed = true)
+        {
+            _folders ??= await _imap.GetFoldersAsync(_imap.PersonalNamespaces[0]);
+            var found = _folders.FirstOrDefault(f => KeyOf(f) == key && !f.Attributes.HasFlag(FolderAttributes.NoSelect));
+            if (found is not null)
+                return (found, key);
+            if (refreshed)
+                throw new InvalidOperationException($"There's no mail folder named '{folder}'. The folders are: "
+                    + string.Join(", ", _folders.Where(f => !f.Attributes.HasFlag(FolderAttributes.NoSelect)).Select(DisplayName).Prepend("Inbox").Distinct()) + ".");
+            _folders = null;  // made since it was listed, perhaps
+        }
     }
 
-    private void CheckIdsStillHold(MailFolder folder, uint uidValidity, bool listing)
+    private static string KeyOf(IMailFolder folder) =>
+        folder.Attributes.HasFlag(FolderAttributes.Inbox) || folder.FullName.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? InboxKey
+        : folder.Attributes.HasFlag(FolderAttributes.Sent) || folder.FullName == "Sent Messages" ? SentKey
+        : folder.Attributes.HasFlag(FolderAttributes.Trash) || folder.FullName == "Deleted Messages" ? DeletedKey
+        : ImapSearch.FolderKey(folder.FullName);
+
+    private static string DisplayName(IMailFolder folder) => KeyOf(folder) == InboxKey ? "Inbox" : folder.FullName;
+
+    private void CheckIdsStillHold(string key, uint uidValidity, bool listing)
     {
-        if (!listing && _uidValidity.TryGetValue(folder, out var seen) && seen != uidValidity)
+        if (!listing && _uidValidity.TryGetValue(key, out var seen) && seen != uidValidity)
         {
-            _uidValidity[folder] = uidValidity;
+            _uidValidity[key] = uidValidity;
             throw new InvalidOperationException(
-                $"iCloud renumbered the {folder} folder since it was listed, so that id may name another email now. List the emails again.");
+                "iCloud renumbered that folder since it was listed, so that id may name another email now. List the emails again.");
         }
-        _uidValidity[folder] = uidValidity;
+        _uidValidity[key] = uidValidity;
     }
 
     /// <summary>The email's summary, or an error that says it isn't there, rather than an empty result.</summary>
