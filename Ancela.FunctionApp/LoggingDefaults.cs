@@ -1,15 +1,22 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Console;
 
 namespace Ancela.FunctionApp;
 
 /// <summary>
-/// What the app logs. Console output is kept in Log Analytics, so a log line must not carry what
-/// a user wrote or what a tool read; the audit log is the record of those.
+/// What the app logs. Its logs are kept in Log Analytics, so a log line must not carry what a user
+/// wrote or what a tool read; the audit log is the record of those.
 /// </summary>
 public static class LoggingDefaults
 {
     public static ILoggingBuilder AddAncelaLogging(this ILoggingBuilder logging) => logging
-        .AddConsole()
+        // No console copy. Every line logged in a function also reaches Log Analytics through the
+        // Functions host (Function.<name>.User), so the console's copy (Host.Function.Console, in
+        // two rows a line) doubled the logs: 2.4 of the 5.3 MB in the three days to 2026-12-07.
+        // Only the worker's start and stop lines were the console's alone. The host builder adds
+        // a console logger itself, so it is switched off rather than not added. A crash still
+        // shows: .NET writes an unhandled exception to stderr.
+        .AddFilter<ConsoleLoggerProvider>(null, LogLevel.None)
         // Information, not Trace: at Trace, Semantic Kernel logs every tool call's arguments and
         // result, and 618 argument and 608 result lines reached Log Analytics in the 30 days to
         // 2026-11-02.
