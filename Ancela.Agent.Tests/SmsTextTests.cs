@@ -3,9 +3,9 @@ using Ancela.Agent.Services;
 namespace Ancela.Agent.Tests;
 
 /// <summary>
-/// A text's body before Twilio sends it: typographic punctuation made plain, so one curly
-/// apostrophe doesn't send the whole text in UCS-2 (67-character segments instead of 153), and
-/// the 1600-character cap.
+/// A text's body before Twilio sends it: markdown's marks dropped, since a text shows them as
+/// they are; typographic punctuation made plain, so one curly apostrophe doesn't send the whole
+/// text in UCS-2 (67-character segments instead of 153); and the 1600-character cap.
 /// </summary>
 public class SmsTextTests
 {
@@ -23,10 +23,43 @@ public class SmsTextTests
         Assert.Equal(sent, SmsText.ForSending(reply));
     }
 
+    [Theory]
+    [InlineData("Done #3, **Buy milk**.", "Done #3, Buy milk.")]
+    [InlineData("1. **6:50 PM** — Your package has shipped", "1. 6:50 PM - Your package has shipped")]
+    [InlineData("__Due today__: renew tags", "Due today: renew tags")]
+    [InlineData("*Note*: closed Monday", "Note: closed Monday")]
+    [InlineData("## Today\n* eggs\n  + bread", "Today\n- eggs\n  - bread")]
+    [InlineData("Run `dotnet test` first", "Run dotnet test first")]
+    [InlineData("See [the forecast](https://forecast.example/sf)", "See the forecast (https://forecast.example/sf)")]
+    public void Markdown_LosesItsMarks_AndKeepsItsWords(string reply, string sent)
+    {
+        Assert.Equal(sent, SmsText.ForSending(reply));
+    }
+
+    [Theory]
+    [InlineData("2 * 3 * 4 = 24")]
+    [InlineData("2*3*4 = 24")]
+    [InlineData("5**2 is 25")]
+    [InlineData("my_file_name and snake_case")]
+    [InlineData("#3 is done")]
+    [InlineData("- eggs\n- bread")]
+    public void TextThatOnlyLooksLikeMarkdown_IsUnchanged(string reply)
+    {
+        Assert.Equal(reply, SmsText.ForSending(reply));
+    }
+
+    [Theory]
+    [InlineData("High 63°F, low 41°F", "High 63F, low 41F")]
+    [InlineData("Turn it 90° left", "Turn it 90 degrees left")]
+    public void Degrees_BecomePlain(string reply, string sent)
+    {
+        Assert.Equal(sent, SmsText.ForSending(reply));
+    }
+
     [Fact]
     public void ATypicalReply_StaysInTheSmsAlphabet()
     {
-        var reply = "You’ve got 3 to‑dos — “call the bank” is due Friday…";
+        var reply = "You’ve got 3 to‑dos — “call the bank” is due Friday… High **63°F**.";
 
         Assert.All(SmsText.ForSending(reply), c => Assert.Contains(c, Gsm7));
     }

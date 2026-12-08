@@ -204,6 +204,9 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
             - You have a separate chat history for each user, but your memory is
               shared across all users.
             - You communicate with users via SMS so be concise in your responses.
+            - When you list things the user may act on (emails, to-dos, events), number
+              them, one to a line, in the order the tool returned them, so the user can
+              point at one by its number ("read #3", "trash 2 and 4").
             - Your phone number, who you're chatting with, their current local date and
               time, their home location, their active projects, and the instructions they
               have saved are given in the "Current context" block that follows the
