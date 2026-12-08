@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Twilio;
 using Twilio.Rest.Api.V2010;
 using Twilio.Rest.Api.V2010.Account;
@@ -47,7 +48,8 @@ public class SmsService
 }
 
 /// <summary>
-/// What a text's body becomes before Twilio sends it.
+/// What a text's body becomes before Twilio sends it: plain text in the SMS alphabet, at most
+/// 1600 characters.
 /// </summary>
 public static class SmsText
 {
@@ -71,10 +73,36 @@ public static class SmsText
         ("\u2022", "-"), ("\u00B7", "-"),
         ("\u00A0", " "), ("\u202F", " "), ("\u2009", " "), ("\u200A", " "),
         ("\u200B", ""), ("\uFEFF", ""),
+        // The weather's degrees, in 4 of the 34 texts after the punctuation above went plain.
+        ("\u00B0F", "F"), ("\u00B0C", "C"), ("\u00B0", " degrees"),
+    ];
+
+    // A text shows no formatting, so markdown arrives as its marks, and **bold** reads as literal
+    // asterisks: 17 of the 34 replies from 2026-12-05 to 12-07 had it (21 of 257 in the two
+    // months before). Each rule keeps the words and drops the marks.
+    private static readonly (Regex Pattern, string Replacement)[] Markdown =
+    [
+        // **bold** and __bold__
+        (new(@"\*\*(?=\S)(.+?)(?<=\S)\*\*"), "$1"),
+        (new(@"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)"), "$1"),
+        // *italic*, but not the asterisks in 2 * 3 * 4 or 2*3
+        (new(@"(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?![\w*])"), "$1"),
+        // `code`
+        (new(@"`([^`\n]+)`"), "$1"),
+        // # A heading
+        (new(@"(?m)^[ \t]*#{1,6}[ \t]+"), ""),
+        // * a bullet, + a bullet
+        (new(@"(?m)^([ \t]*)[*+][ \t]+"), "$1- "),
+        // [text](url)
+        (new(@"\[([^\]\n]+)\]\((https?://[^)\s]+)\)"), "$1 ($2)"),
     ];
 
     public static string ForSending(string message)
     {
+        foreach (var (pattern, replacement) in Markdown)
+        {
+            message = pattern.Replace(message, replacement);
+        }
         foreach (var (from, to) in Plain)
         {
             message = message.Replace(from, to, StringComparison.Ordinal);

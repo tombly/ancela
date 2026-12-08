@@ -160,6 +160,16 @@ public class AgentICloudTests : AgentTestBase
             CreateEmail("lunch", "office@school.example", "Lunch menu changes", hoursAgo: 5),
         ];
         SetupEmails(search => search is null ? [.. fromTheOffice, .. NewestFifty()[..48]] : fromTheOffice);
+        // The model often reads each email first. Unset, the mock read them as nothing found, and
+        // the model stopped there in 6 of 10 attempts (2026-12-07); a real mailbox has the emails.
+        MockAccounts
+            .Setup(g => g.GetEmailAsync(It.IsAny<string>()))
+            .ReturnsAsync((string id) => new EmailContentModel
+            {
+                Id = id, Subject = fromTheOffice.Single(e => e.Id == id).Subject, From = "office@school.example",
+                To = [], Cc = [], ReceivedDateTime = fromTheOffice.Single(e => e.Id == id).Received,
+                Body = "Please read the attached details.", Truncated = false, Attachments = [],
+            });
         MockAccounts
             .Setup(g => g.RenderEmailAsEpubAsync(It.IsAny<string>(), It.IsAny<TimeZoneInfo>(), It.IsAny<bool>()))
             .ReturnsAsync((string id, TimeZoneInfo _, bool _) => new EmailEpubModel
@@ -216,6 +226,59 @@ public class AgentICloudTests : AgentTestBase
         await SendUntilAsync("Yes, include the images.", () =>
             renders.Should().Equal([true], because: "the yes downloads the images, and the email is sent once"),
             reset: () => { history.Clear(); history.AddRange(afterFirst); renders.Clear(); });
+    }
+
+    [Fact]
+    public async Task AnEmailList_IsNumbered_AndANumberLaterMeansThatEmail()
+    {
+        // Over SMS, the way to point at an email in a list is its number, as with to-dos: "what
+        // does #3 say?", "trash 2 and 4". The next message sees only the reply, not the ids.
+        var history = UseRecordedHistory();
+        EmailSummary[] inbox =
+        [
+            CreateEmail("shipped", "orders@shop.example", "Your package has shipped", hoursAgo: 0.5),
+            CreateEmail("dentist", "office@dental.example", "Appointment reminder for Tuesday", hoursAgo: 1),
+            CreateEmail("trip", "office@school.example", "Field trip permission form", hoursAgo: 2),
+            CreateEmail("statement", "support@bank.example", "Your statement is ready", hoursAgo: 3),
+            CreateEmail("sale", "news@shop.example", "Fall sale ends tonight", hoursAgo: 4),
+        ];
+        SetupEmails(_ => inbox);
+        MockAccounts
+            .Setup(g => g.GetEmailAsync(It.IsAny<string>()))
+            .ReturnsAsync((string id) => new EmailContentModel
+            {
+                Id = id, Subject = inbox.Single(e => e.Id == id).Subject, From = inbox.Single(e => e.Id == id).FromAddress,
+                To = [], Cc = [], ReceivedDateTime = inbox.Single(e => e.Id == id).Received,
+                Body = "Please sign and return the form by Friday.", Truncated = false, Attachments = [],
+            });
+        MockAccounts
+            .Setup(g => g.MoveToDeletedItemsAsync(It.IsAny<string>()))
+            .ReturnsAsync((string id) => $"Moved '{inbox.Single(e => e.Id == id).Subject}' to Deleted Messages.");
+
+        await SendUntilAsync("What's in my inbox?", reply =>
+        {
+            // Each email on its own numbered line, newest first.
+            for (var i = 0; i < inbox.Length; i++)
+            {
+                reply.Should().MatchRegex($@"(?m)^\s*{i + 1}[.)]\s.*{System.Text.RegularExpressions.Regex.Escape(inbox[i].Subject[..12])}",
+                    because: $"email {i + 1} is '{inbox[i].Subject}'; the reply was: {reply}");
+            }
+        }, reset: history.Clear);
+
+        var afterList = history.ToList();
+        await SendUntilAsync("What does #3 say?", () =>
+        {
+            MockAccounts.Verify(g => g.GetEmailAsync("trip"), Times.AtLeastOnce);
+            MockAccounts.Verify(g => g.GetEmailAsync(It.Is<string>(id => id != "trip")), Times.Never);
+        }, reset: () => { history.Clear(); history.AddRange(afterList); MockAccounts.Invocations.Clear(); });
+
+        var afterRead = history.ToList();
+        await SendUntilAsync("Trash 2 and 4", () =>
+        {
+            MockAccounts.Verify(g => g.MoveToDeletedItemsAsync("dentist"), Times.Once);
+            MockAccounts.Verify(g => g.MoveToDeletedItemsAsync("statement"), Times.Once);
+            MockAccounts.Verify(g => g.MoveToDeletedItemsAsync(It.Is<string>(id => id != "dentist" && id != "statement")), Times.Never);
+        }, reset: () => { history.Clear(); history.AddRange(afterRead); MockAccounts.Invocations.Clear(); });
     }
 
     [Fact]
