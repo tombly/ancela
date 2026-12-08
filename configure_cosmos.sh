@@ -6,12 +6,28 @@ echo "Configuring $resource_group/$cosmos_account..."
 
 principal_id=$(az ad signed-in-user show --query id -o tsv)
 
-az cosmosdb sql role assignment create \
+# Each create adds another assignment, even for the same role and scope (7 copies of yours by
+# 2026-12-07), so make one only when you have none. 00000000-0000-0000-0000-000000000002 is
+# Cosmos DB Built-in Data Contributor.
+existing=$(az cosmosdb sql role assignment list \
   --account-name $cosmos_account \
   --resource-group $resource_group \
-  --scope "/" \
-  --principal-id $principal_id \
-  --role-definition-name "Cosmos DB Built-in Data Contributor"
+  --query "length([?principalId=='$principal_id' && ends_with(roleDefinitionId, '/00000000-0000-0000-0000-000000000002')])" \
+  -o tsv)
+
+if [ -z "$existing" ]; then
+  echo "Couldn't list the account's role assignments." >&2
+  exit 1
+elif [ "$existing" = "0" ]; then
+  az cosmosdb sql role assignment create \
+    --account-name $cosmos_account \
+    --resource-group $resource_group \
+    --scope "/" \
+    --principal-id $principal_id \
+    --role-definition-name "Cosmos DB Built-in Data Contributor"
+else
+  echo "You already have Cosmos DB Built-in Data Contributor."
+fi
 
 az cosmosdb sql database create \
   --account-name $cosmos_account \
