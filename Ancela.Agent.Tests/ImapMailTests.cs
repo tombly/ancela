@@ -27,7 +27,7 @@ public class ImapMailTests
 
     [Theory]
     [InlineData("Old Receipts", "old-receipts")]
-    [InlineData("Triage", "triage")]
+    [InlineData("Garden Club", "garden-club")]
     [InlineData("Projects/2026 Taxes", "projects-2026-taxes")]
     public void AFoldersKey_IsItsNameInLowerCase_WithDashes(string name, string key) =>
         ImapSearch.FolderKey(name).Should().Be(key);
