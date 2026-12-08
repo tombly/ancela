@@ -36,4 +36,5 @@ public class EmailModel
     public required DateTimeOffset Received { get; init; }
     public required string BodyPreview { get; init; }
     public required bool IsRead { get; init; }
+    public bool IsFlagged { get; init; }
 }

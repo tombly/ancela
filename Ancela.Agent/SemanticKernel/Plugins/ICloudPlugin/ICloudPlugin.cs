@@ -76,7 +76,9 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
          [Description("Only emails that arrived before this time on the user's clock, 'yyyy-MM-ddTHH:mm'.")]
          string? before = null,
          [Description("True for unread emails only.")]
-         bool unreadOnly = false)
+         bool unreadOnly = false,
+         [Description("True for flagged emails only.")]
+         bool flaggedOnly = false)
     {
         var timeZone = KernelData.UserTimeZone(kernel);
         var search = new EmailSearch
@@ -89,6 +91,7 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
             Since = UserTime(since, timeZone, nameof(since)),
             Before = UserTime(before, timeZone, nameof(before)),
             UnreadOnly = unreadOnly,
+            FlaggedOnly = flaggedOnly,
         };
 
         // The contacts name each sender as the user's mail app does, and stand behind a name in from
@@ -205,6 +208,7 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
             Received = TimeZoneInfo.ConvertTime(email.Received, timeZone),
             BodyPreview = email.Preview,
             IsRead = email.IsRead,
+            IsFlagged = email.IsFlagged,
         };
     }
 
@@ -223,6 +227,7 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
         if (search.Since is { } since) parts.Add($"since {TimeZoneInfo.ConvertTime(since, timeZone):yyyy-MM-dd HH:mm}");
         if (search.Before is { } before) parts.Add($"before {TimeZoneInfo.ConvertTime(before, timeZone):yyyy-MM-dd HH:mm}");
         if (search.UnreadOnly) parts.Add("unread");
+        if (search.FlaggedOnly) parts.Add("flagged");
         return parts.Count == 0 ? "everything (the newest emails)" : string.Join("; ", parts);
     }
 
@@ -270,9 +275,35 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
         return await mailClient.MoveToDeletedItemsAsync(emailId);
     }
 
+    [KernelFunction("move_email")]
+    [Tool(Email = OneEmail.Changes)]
+    [Description("Moves one email to another of the user's mail folders, such as Archive to archive it; list_mail_folders "
+        + "names them. Only when the user asks. The move gives the email a new id, which the result gives.")]
+    public async Task<string> MoveEmailAsync(
+         [Description("The email's id, exactly as returned by get_recent_emails.")]
+         string emailId,
+         [Description("The folder to move it to, as list_mail_folders names it.")]
+         string folder)
+    {
+        return await mailClient.MoveAsync(emailId, folder);
+    }
+
+    [KernelFunction("flag_email")]
+    [Tool(Email = OneEmail.Changes)]
+    [Description("Flags one email, or takes its flag off. Only when the user asks.")]
+    public async Task<string> FlagEmailAsync(
+         [Description("The email's id, exactly as returned by get_recent_emails.")]
+         string emailId,
+         [Description("True to flag it, false to take the flag off.")]
+         bool flagged = true)
+    {
+        return await mailClient.FlagAsync(emailId, flagged);
+    }
+
     [KernelFunction("send_email")]
     [Tool(OffAfter = UntrustedSource.Any)]
-    [Description("Sends an email to the specified recipient.")]
+    [Description("Sends a new email to the specified recipient. To answer or pass on an email, use reply_to_email or "
+        + "forward_email instead, which keep it in its conversation.")]
     public async Task<string> SendEmailAsync(
          [Description("The email address of the recipient.")]
          string toAddress,
@@ -282,6 +313,40 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
          string body)
     {
         return await mailClient.SendEmailAsync(toAddress, subject, body);
+    }
+
+    // A reply quotes the email and a forward carries all of it; neither passes through the model,
+    // which writes only the user's words (body, note), as send_email_to_remarkable sends an email.
+    [KernelFunction("reply_to_email")]
+    [Tool(OffAfter = UntrustedSource.Any)]
+    [Description("Replies to one email, in its conversation: to its sender, or with replyAll to everyone it went to as "
+        + "well, quoting it below the reply. Write only the reply itself.")]
+    public async Task<string> ReplyToEmailAsync(
+         Kernel kernel,
+         [Description("The email's id, exactly as returned by get_recent_emails.")]
+         string emailId,
+         [Description("The reply, as the user wants it sent, without the quoted email.")]
+         string body,
+         [Description("True to reply to everyone the email went to, not only its sender.")]
+         bool replyAll = false)
+    {
+        return await mailClient.ReplyAsync(emailId, body, replyAll, KernelData.UserTimeZone(kernel));
+    }
+
+    [KernelFunction("forward_email")]
+    [Tool(OffAfter = UntrustedSource.Any)]
+    [Description("Forwards one email, whole, with its attachments, to an email address, after an optional note from "
+        + "the user.")]
+    public async Task<string> ForwardEmailAsync(
+         Kernel kernel,
+         [Description("The email's id, exactly as returned by get_recent_emails.")]
+         string emailId,
+         [Description("The email address to forward it to.")]
+         string toAddress,
+         [Description("What the user wants to say above the forwarded email, if anything.")]
+         string? note = null)
+    {
+        return await mailClient.ForwardAsync(emailId, toAddress, note, KernelData.UserTimeZone(kernel));
     }
 
     #endregion

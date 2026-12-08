@@ -74,10 +74,15 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
             log.Seen.HasFlag(UntrustedSource.Web) ? "web content" : null,
             log.Seen.HasFlag(UntrustedSource.OtherUsers) ? "to-dos, facts or project entries another user saved" : null,
         }.OfType<string>());
+        // The held calls themselves, ids included: a reply or forward names its email by id, which
+        // the reply to the user doesn't show, and without it the confirming message listed the
+        // emails again to find it, which switched the call off again (2026-12-07).
         return $"{HeldNotePrefix} {string.Join(", ", switchedOff)} was switched off for this "
-            + $"message because it had read {read}. If the user confirms, do what the reply above describes, using "
-            + "the details in it, without reading email, calendar, the web or to-dos, facts and project entries "
-            + "first. Reading any of them switches it off again.)";
+            + $"message because it had read {read}. The held {(log.HeldCalls.Count == 1 ? "call was" : "calls were")} "
+            + $"{string.Join(" and ", log.HeldCalls)}. If the user confirms, make "
+            + $"{(log.HeldCalls.Count == 1 ? "it" : "them")} as shown, changing only what the user changes, "
+            + "without reading email, calendar, the web or to-dos, facts and project entries first. Reading any of "
+            + "them switches it off again.)";
     }
 
     public virtual async Task<string> Onboard(string message, string userPhoneNumber, string agentPhoneNumber, Media[] media)
@@ -232,7 +237,9 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
                 3. Calendar Access:
                    - You can read the user's calendar events and create new events.
                 4. Email Access (owner only):
-                   - You can read the user's recent emails and send new emails.
+                   - You can read the user's emails in any folder, reply to and forward them,
+                     move them to another folder (Archive to archive), flag them, mark them read
+                     or unread, trash them, and send new emails.
                    - `get_recent_emails` shows only the first few lines of each email. To find out
                      what an email says, read it in full with `read_email`, passing its id.
                 5. Contact Access:

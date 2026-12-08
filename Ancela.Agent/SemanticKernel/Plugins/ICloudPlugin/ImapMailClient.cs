@@ -85,7 +85,8 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
                     s.Envelope?.From.Mailboxes.FirstOrDefault()?.Address ?? string.Empty,
                     s.InternalDate ?? DateTimeOffset.MinValue,
                     Preview(s.PreviewText),
-                    s.Flags?.HasFlag(MessageFlags.Seen) ?? false))
+                    s.Flags?.HasFlag(MessageFlags.Seen) ?? false,
+                    s.Flags?.HasFlag(MessageFlags.Flagged) ?? false))
                 .ToList();
             return new EmailListing(DisplayName(mailbox), mailbox.Count, unread, matching.Count, emails, outsideWindow);
         });
@@ -167,14 +168,17 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
         });
     }
 
-    public Task<string> MoveToDeletedItemsAsync(string messageId)
+    public Task<string> MoveToDeletedItemsAsync(string messageId) => MoveAsync(messageId, DeletedKey);
+
+    public Task<string> MoveAsync(string messageId, string folder)
     {
-        var (folder, uid) = ImapSearch.ParseEmailId(messageId);
-        return InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async (mailbox, _) =>
+        var (from, uid) = ImapSearch.ParseEmailId(messageId);
+        return InFolderAsync(from, FolderAccess.ReadWrite, listing: false, async (mailbox, key) =>
         {
             var summary = await SummaryAsync(mailbox, uid, MessageSummaryItems.Envelope);
-            if (folder == DeletedKey)
-                return Changed(summary, "That email is already in Deleted Messages");
+            var (target, targetKey) = await FolderAsync(folder);
+            if (targetKey == key)
+                return Changed(summary, $"That email is already in {DisplayName(target)}");
 
             // Without MOVE, MailKit copies the email, marks it \Deleted and expunges it. Only UIDPLUS
             // limits that expunge to this one email; without it, it would also remove any other email
@@ -182,17 +186,32 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
             if (!_imap.Capabilities.HasFlag(ImapCapabilities.Move) && !_imap.Capabilities.HasFlag(ImapCapabilities.UidPlus))
                 throw new InvalidOperationException("iCloud's mail server offers neither MOVE nor UIDPLUS, so an email can't be moved safely.");
 
-            await mailbox.MoveToAsync(uid, (await FolderAsync(DeletedKey)).Folder);
-            return Changed(summary, "Moved to Deleted Messages");
+            var moved = await mailbox.MoveToAsync(uid, target);
+            // UIDPLUS gives the email's UID in its new folder, so the model can keep working on it.
+            return Changed(summary, $"Moved to {DisplayName(target)}")
+                + (moved is { } newUid ? $" Its id is now {ImapSearch.EmailId(targetKey, newUid)}." : " It has a new id there: list that folder to find it.");
+        });
+    }
+
+    public Task<string> FlagAsync(string messageId, bool flagged)
+    {
+        var (folder, uid) = ImapSearch.ParseEmailId(messageId);
+        return InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async (mailbox, _) =>
+        {
+            var summary = await SummaryAsync(mailbox, uid, MessageSummaryItems.Envelope | MessageSummaryItems.Flags);
+            var state = flagged ? "flagged" : "not flagged";
+            if ((summary.Flags?.HasFlag(MessageFlags.Flagged) ?? false) == flagged)
+                return Changed(summary, $"That email is already {state}");
+
+            await mailbox.StoreAsync(uid, new StoreFlagsRequest(flagged ? StoreAction.Add : StoreAction.Remove, MessageFlags.Flagged) { Silent = true });
+            return Changed(summary, flagged ? "Flagged" : "Unflagged");
         });
     }
 
     public async Task<string> SendEmailAsync(string toAddress, string subject, string body)
     {
         var from = SendingAddress();
-        // A name the model passed for an address ("Bob") fails here rather than at iCloud.
-        if (!MailboxAddress.TryParse(toAddress, out var to) || !to.Address.Contains('@'))
-            throw new InvalidOperationException($"'{toAddress}' isn't an email address.");
+        var to = Recipient(toAddress);
 
         var message = new MimeMessage();
         message.From.Add(from);
@@ -200,6 +219,55 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
         message.Subject = subject;
         message.Body = new TextPart(TextFormat.Plain) { Text = body };
 
+        await SendAsync(message);
+        return $"Email sent successfully to {to.Address}";
+    }
+
+    public async Task<string> ReplyAsync(string messageId, string body, bool replyAll, TimeZoneInfo timeZone)
+    {
+        var from = SendingAddress();
+        var (folder, uid) = ImapSearch.ParseEmailId(messageId);
+        var original = await InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async (mailbox, _) =>
+        {
+            await SummaryAsync(mailbox, uid, MessageSummaryItems.UniqueId);
+            return await mailbox.GetMessageAsync(uid);
+        });
+
+        var reply = MailComposer.Reply(original, from, body, replyAll, [_user], timeZone);
+        await SendAsync(reply);
+        // As a mail app does, so the user's mail app shows it was answered.
+        await InFolderAsync(folder, FolderAccess.ReadWrite, listing: false, async (mailbox, _) =>
+        {
+            await mailbox.StoreAsync(uid, new StoreFlagsRequest(StoreAction.Add, MessageFlags.Answered) { Silent = true });
+            return true;
+        });
+        return MailText.Changed(original.Subject, original.From.Mailboxes.FirstOrDefault()?.Address,
+            $"Replied to {string.Join(", ", reply.To.Mailboxes.Concat(reply.Cc.Mailboxes).Select(m => m.Address))}");
+    }
+
+    public async Task<string> ForwardAsync(string messageId, string toAddress, string? note, TimeZoneInfo timeZone)
+    {
+        var from = SendingAddress();
+        var to = Recipient(toAddress);
+        var (folder, uid) = ImapSearch.ParseEmailId(messageId);
+        var original = await InFolderAsync(folder, FolderAccess.ReadOnly, listing: false, async (mailbox, _) =>
+        {
+            await SummaryAsync(mailbox, uid, MessageSummaryItems.UniqueId);
+            return await mailbox.GetMessageAsync(uid);
+        });
+
+        await SendAsync(MailComposer.Forward(original, from, to, note, timeZone));
+        return MailText.Changed(original.Subject, original.From.Mailboxes.FirstOrDefault()?.Address, $"Forwarded to {to.Address}");
+    }
+
+    // A name the model passed for an address ("Bob") fails here rather than at iCloud.
+    private static MailboxAddress Recipient(string toAddress) =>
+        MailboxAddress.TryParse(toAddress, out var to) && to.Address.Contains('@')
+            ? to
+            : throw new InvalidOperationException($"'{toAddress}' isn't an email address.");
+
+    private async Task SendAsync(MimeMessage message)
+    {
         using (var smtp = new SmtpClient())
         {
             await smtp.ConnectAsync(SmtpHost, 587, SecureSocketOptions.StartTls);
@@ -213,7 +281,6 @@ public sealed class ImapMailClient(ILinkedImageFetcher _imageFetcher) : IMailCli
         // get_recent_emails' Sent folder finds it.
         await InFolderAsync(SentKey, FolderAccess.ReadWrite, listing: true,
             async (mailbox, _) => await mailbox.AppendAsync(new AppendRequest(message, MessageFlags.Seen)));
-        return $"Email sent successfully to {to.Address}";
     }
 
     public Task<int> GetLinkedImageCountAsync(string messageId)

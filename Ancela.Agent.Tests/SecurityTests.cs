@@ -48,7 +48,9 @@ public class SecurityTests
     // Functions that must never appear in autonomous kernel profiles.
     private static readonly HashSet<string> Denied = new(StringComparer.OrdinalIgnoreCase)
     {
-        "send_sms", "send_email",
+        "send_sms", "send_email", "reply_to_email", "forward_email",
+        // Email changes a run may not make: it may only mark read and trash (scheduled tasks).
+        "move_email", "flag_email",
         "create_calendar_event",
         "register_user",
         "save_todo", "delete_todo",
@@ -401,6 +403,10 @@ public class SecurityTests
     [InlineData("read_attachment")]
     [InlineData("trash_email")]
     [InlineData("mark_email_read")]
+    [InlineData("move_email")]
+    [InlineData("flag_email")]
+    [InlineData("reply_to_email")]
+    [InlineData("forward_email")]
     public async Task AutonomousToolGuardFilter_BlocksOwnerOnlyFunction_ForNonOwnerInChatProfile(string functionName)
     {
         // A non-owner registered user is read-only: owner-only functions are hard-denied even
@@ -465,6 +471,10 @@ public class SecurityTests
     [InlineData("get_recent_emails", "remember_instruction")]
     [InlineData("get_recent_emails", "forget_instruction")]
     [InlineData("read_email", "send_email")]
+    [InlineData("read_email", "reply_to_email")]   // an email can ask to be answered, or to be sent on
+    [InlineData("read_email", "forward_email")]
+    [InlineData("get_recent_emails", "forward_email")]
+    [InlineData("web_search", "forward_email")]
     [InlineData("read_email", "send_sms")]
     [InlineData("read_email", "web_fetch")]
     [InlineData("read_email", "remember_instruction")]
@@ -514,6 +524,22 @@ public class SecurityTests
             .WithMessage("*send_email(toAddress: bob@example.com; subject: Re: Thursday; body: Yes, Thursday at 3 works.)*");
     }
 
+    [Fact]
+    public async Task UntrustedRead_KeepsTheHeldCall_ForTheConfirmingMessage()
+    {
+        // A reply names its email by id, which the reply to the user doesn't show; the note in
+        // history carries the call, so the confirming message needn't list the emails again.
+        var kernel = GuardedChatKernel();
+        await InvokeAsync(kernel, "read_email");
+        var reply = KernelFunctionFactory.CreateFromMethod(
+            (string emailId, string body) => "ok", functionName: "reply_to_email");
+
+        var act = async () => await kernel.InvokeAsync(reply, new KernelArguments { ["emailId"] = "inbox-4821", ["body"] = "Yes, 3 works." });
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+        KernelData.UntrustedContent(kernel).HeldCalls.Should().Equal("reply_to_email(emailId: inbox-4821; body: Yes, 3 works.)");
+    }
+
     [Theory]
     [InlineData("get_recent_emails", "send_email_to_remarkable")]  // sends only to the owner's tablet
     [InlineData("get_recent_emails", "create_calendar_event")]   // no attendees, so no invitation goes out
@@ -522,6 +548,8 @@ public class SecurityTests
     [InlineData("read_attachment", "lookup_ip")]                 // the registries are the only place it goes
     [InlineData("read_email", "trash_email")]                    // moves only within the owner's mailbox, and can be undone
     [InlineData("read_email", "mark_email_read")]                // likewise
+    [InlineData("read_email", "move_email")]                     // likewise
+    [InlineData("read_email", "flag_email")]                     // likewise
     [InlineData("web_search", "web_fetch")]                      // opening a result is what search is for
     [InlineData("web_fetch", "web_fetch")]
     [InlineData("get_contacts", "send_email")]                   // the user's own address book is not outside text
