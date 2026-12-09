@@ -242,6 +242,8 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     keyVaultReferenceIdentity: identity.id
     siteConfig: {
       minTlsVersion: '1.2'
+      // Nothing deploys over FTP, and with basic publishing off it couldn't sign in anyway.
+      ftpsState: 'Disabled'
       appSettings: concat(connectionSettings, secretSettings)
     }
     functionAppConfig: {
