@@ -133,7 +133,7 @@ public class EmailSearchTests
         var (kernel, _, _) = Build();
 
         kernel.Plugins["ICloudPlugin"]["get_recent_emails"].Metadata.Parameters.Select(p => p.Name)
-            .Should().Equal("folder", "from", "to", "subject", "text", "since", "before", "unreadOnly");
+            .Should().Equal("folder", "from", "to", "subject", "text", "since", "before", "unreadOnly", "flaggedOnly");
     }
 
     private static EmailSummary Summary(string id, string? name, string address, DateTimeOffset? received = null) =>

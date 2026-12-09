@@ -21,7 +21,8 @@ public record EmailSearch
     public DateTimeOffset? Since { get; init; }
     public DateTimeOffset? Before { get; init; }
     public bool UnreadOnly { get; init; }
+    public bool FlaggedOnly { get; init; }
 
     public bool Narrows => From is not null || To is not null || Subject is not null || Text is not null
-        || Since is not null || Before is not null || UnreadOnly;
+        || Since is not null || Before is not null || UnreadOnly || FlaggedOnly;
 }

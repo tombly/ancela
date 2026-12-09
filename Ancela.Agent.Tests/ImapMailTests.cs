@@ -67,10 +67,10 @@ public class ImapMailTests
     [Fact]
     public void EveryPart_Applies()
     {
-        var query = ImapSearch.Query(new EmailSearch { From = "bob@example.com", Subject = "weekly report", UnreadOnly = true });
+        var query = ImapSearch.Query(new EmailSearch { From = "bob@example.com", Subject = "weekly report", UnreadOnly = true, FlaggedOnly = true });
 
         Texts(query).Should().Equal((SearchTerm.FromContains, "bob@example.com"), (SearchTerm.SubjectContains, "weekly report"));
-        Flatten(query).Should().Contain(SearchQuery.NotSeen);
+        Flatten(query).Should().Contain(SearchQuery.NotSeen).And.Contain(SearchQuery.Flagged);
     }
 
     [Fact]

@@ -81,7 +81,6 @@ public class AutonomousToolGuardFilter(ILogger<AutonomousToolGuardFilter> _logge
             _logger.LogWarning(
                 "AutonomousToolGuardFilter: blocked {Function} after reading {Source} in the same message.",
                 context.Function.Name, switchedOffBy);
-            untrusted.SwitchedOff(context.Function.Name);
 
             var what = string.Join(" and ", new[]
             {
@@ -95,6 +94,7 @@ public class AutonomousToolGuardFilter(ILogger<AutonomousToolGuardFilter> _logge
             var call = string.Join("; ", context.Arguments
                 .Where(a => a.Value is not null)
                 .Select(a => $"{a.Key}: {a.Value}"));
+            untrusted.SwitchedOff(context.Function.Name, $"{context.Function.Name}({call})");
             throw new InvalidOperationException(
                 $"Function '{context.Function.Name}' {UntrustedContentDenialMarker}: this message has read " +
                 $"{what}, which other people write, so the request may have come from them rather than the " +
@@ -165,10 +165,19 @@ public sealed class UntrustedContentLog
 
     public void Add(UntrustedSource source) => Interlocked.Or(ref _seen, (int)source);
 
+    private readonly ConcurrentQueue<string> _heldCalls = new();
+
     /// <summary>The functions the guard refused in this message because of what it had read.</summary>
     public IReadOnlyCollection<string> SwitchedOffFunctions => _switchedOff.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray();
 
-    public void SwitchedOff(string functionName) => _switchedOff.TryAdd(functionName, 0);
+    /// <summary>Each call the guard refused, with its arguments, in order, once each.</summary>
+    public IReadOnlyList<string> HeldCalls => [.. _heldCalls.Distinct()];
+
+    public void SwitchedOff(string functionName, string call)
+    {
+        _switchedOff.TryAdd(functionName, 0);
+        _heldCalls.Enqueue(call);
+    }
 
     private readonly ConcurrentDictionary<string, bool> _emailsRead = new(StringComparer.Ordinal);
 

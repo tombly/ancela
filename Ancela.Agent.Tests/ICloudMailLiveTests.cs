@@ -125,6 +125,58 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Flag_AndMoveToArchive_AndTheNewIdWorks()
+    {
+        if (await AppendAsync() is not { } client) return;
+        var id = (await FindAsync(client, new EmailSearch { Subject = Subject })).Emails.Single().Id;
+
+        (await client.FlagAsync(id, true)).Should().StartWith("Flagged");
+        (await client.FlagAsync(id, true)).Should().StartWith("That email is already flagged");
+        (await client.ListEmailsAsync(new EmailSearch { Subject = Subject, FlaggedOnly = true }))
+            .Emails.Should().ContainSingle().Which.IsFlagged.Should().BeTrue();
+
+        var moved = await client.MoveAsync(id, "Archive");
+        _output.WriteLine(moved.Replace(Subject, "(the test email)"));
+        moved.Should().StartWith("Moved to Archive").And.Contain("Its id is now archive-", because: "UIDPLUS gives the new UID");
+        var newId = moved[(moved.IndexOf("Its id is now ") + "Its id is now ".Length)..].TrimEnd('.');
+
+        (await client.FlagAsync(newId, false)).Should().StartWith("Unflagged", because: "the id the move gave names the email");
+        (await client.MoveAsync(newId, "Archive")).Should().StartWith("That email is already in Archive");
+        (await client.ListEmailsAsync(new EmailSearch { Subject = Subject })).Emails.Should().BeEmpty(because: "it left the Inbox");
+        (await FindAsync(client, new EmailSearch { Folder = "Archive", Subject = Subject })).Emails.Should().ContainSingle()
+            .Which.IsFlagged.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Forward_SendsTheWholeEmail_WithItsAttachment()
+    {
+        if (_from is null || Environment.GetEnvironmentVariable("ANCELA_LIVE_SEND") != "1")
+        {
+            _output.WriteLine("Skipped: set ANCELA_LIVE_SEND=1 and Parameters:icloud-from-address to forward a test email to the owner's own address.");
+            return;
+        }
+        if (await AppendAsync() is not { } client) return;
+        var id = (await FindAsync(client, new EmailSearch { Subject = Subject })).Emails.Single().Id;
+
+        (await client.ForwardAsync(id, _from, "Forwarded by ICloudMailLiveTests.", TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles")))
+            .Should().StartWith($"Forwarded to {MailboxAddress.Parse(_from).Address}");
+
+        // It arrives in the Inbox beside the test's own email, as Fwd: with the attachment.
+        var clock = Stopwatch.StartNew();
+        EmailSummary? forward = null;
+        while (forward is null && clock.Elapsed < SearchWait)
+        {
+            forward = (await client.ListEmailsAsync(new EmailSearch { Subject = $"Fwd: {Subject}" })).Emails.FirstOrDefault();
+            if (forward is null) await Task.Delay(TimeSpan.FromSeconds(3));
+        }
+        _output.WriteLine($"Delivered after {clock.Elapsed.TotalSeconds:0} s");
+        forward.Should().NotBeNull();
+        var email = await client.GetEmailAsync(forward!.Id);
+        email.Body.Should().Contain("Forwarded by ICloudMailLiveTests.").And.Contain($"{_token}body");
+        email.Attachments.Should().Contain($"notes-{_token}.csv");
+    }
+
+    [Fact]
     public async Task RenderEmail_PutsItsEmbeddedPictureInTheBook()
     {
         if (await AppendAsync() is not { } client) return;
@@ -216,7 +268,7 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
         return imap;
     }
 
-    /// <summary>Deletes this test's emails for good, and nothing else, from the Inbox, Junk, Sent and Deleted Messages.</summary>
+    /// <summary>Deletes this test's emails for good, and nothing else, from the Inbox, Junk, Archive, Sent and Deleted Messages.</summary>
     public async Task DisposeAsync()
     {
         if (_client is not null)
@@ -226,7 +278,7 @@ public class ICloudMailLiveTests(ITestOutputHelper _output) : IAsyncLifetime
 
         using var imap = await SignInAsync();
         var folders = await imap.GetFoldersAsync(imap.PersonalNamespaces[0]);
-        foreach (var folder in folders.Where(f => f.Attributes.HasFlag(FolderAttributes.Inbox) || f.FullName is "INBOX" or "Junk"
+        foreach (var folder in folders.Where(f => f.Attributes.HasFlag(FolderAttributes.Inbox) || f.FullName is "INBOX" or "Junk" or "Archive"
             || f.Attributes.HasFlag(FolderAttributes.Sent) || f.Attributes.HasFlag(FolderAttributes.Trash)))
         {
             await folder.OpenAsync(FolderAccess.ReadWrite);

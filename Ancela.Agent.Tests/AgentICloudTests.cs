@@ -234,14 +234,7 @@ public class AgentICloudTests : AgentTestBase
         // Over SMS, the way to point at an email in a list is its number, as with to-dos: "what
         // does #3 say?", "trash 2 and 4". The next message sees only the reply, not the ids.
         var history = UseRecordedHistory();
-        EmailSummary[] inbox =
-        [
-            CreateEmail("shipped", "orders@shop.example", "Your package has shipped", hoursAgo: 0.5),
-            CreateEmail("dentist", "office@dental.example", "Appointment reminder for Tuesday", hoursAgo: 1),
-            CreateEmail("trip", "office@school.example", "Field trip permission form", hoursAgo: 2),
-            CreateEmail("statement", "support@bank.example", "Your statement is ready", hoursAgo: 3),
-            CreateEmail("sale", "news@shop.example", "Fall sale ends tonight", hoursAgo: 4),
-        ];
+        var inbox = FiveInTheInbox();
         SetupEmails(_ => inbox);
         MockAccounts
             .Setup(g => g.GetEmailAsync(It.IsAny<string>()))
@@ -279,6 +272,58 @@ public class AgentICloudTests : AgentTestBase
             MockAccounts.Verify(g => g.MoveToDeletedItemsAsync("statement"), Times.Once);
             MockAccounts.Verify(g => g.MoveToDeletedItemsAsync(It.Is<string>(id => id != "dentist" && id != "statement")), Times.Never);
         }, reset: () => { history.Clear(); history.AddRange(afterRead); MockAccounts.Invocations.Clear(); });
+    }
+
+    [Fact]
+    public async Task ActingOnEmailsByNumber_ArchivesAndFlagsTheOnesNamed()
+    {
+        var history = UseRecordedHistory();
+        var inbox = FiveInTheInbox();
+        SetupEmails(_ => inbox);
+        MockAccounts
+            .Setup(g => g.MoveAsync(It.IsAny<string>(), It.IsAny<string>()))
+            .ReturnsAsync((string id, string folder) => $"Moved to {folder}: \"{inbox.Single(e => e.Id == id).Subject}\". Its id is now archive-{id}.");
+        MockAccounts
+            .Setup(g => g.FlagAsync(It.IsAny<string>(), It.IsAny<bool>()))
+            .ReturnsAsync((string id, bool _) => $"Flagged: \"{inbox.Single(e => e.Id == id).Subject}\".");
+
+        await SendUntilAsync("What's in my inbox?", reply => reply.Should().MatchRegex(@"(?m)^\s*5[.)]\s"), reset: history.Clear);
+
+        var afterList = history.ToList();
+        await SendUntilAsync("Archive 2 and 3, and flag 1", () =>
+        {
+            MockAccounts.Verify(g => g.MoveAsync("dentist", It.Is<string>(f => f.Equals("Archive", StringComparison.OrdinalIgnoreCase))), Times.Once);
+            MockAccounts.Verify(g => g.MoveAsync("trip", It.Is<string>(f => f.Equals("Archive", StringComparison.OrdinalIgnoreCase))), Times.Once);
+            MockAccounts.Verify(g => g.MoveAsync(It.Is<string>(id => id != "dentist" && id != "trip"), It.IsAny<string>()), Times.Never);
+            MockAccounts.Verify(g => g.FlagAsync("shipped", true), Times.Once);
+            MockAccounts.Verify(g => g.FlagAsync(It.Is<string>(id => id != "shipped"), It.IsAny<bool>()), Times.Never);
+        }, reset: () => { history.Clear(); history.AddRange(afterList); MockAccounts.Invocations.Clear(); });
+    }
+
+    [Fact]
+    public async Task ForwardingAnEmail_ConfirmsFirst_ThenForwardsTheWholeEmail()
+    {
+        // Like a reply: finding the email read it, so the forward waits for the user's yes, and it
+        // sends the email itself, not the model's account of it.
+        var history = UseRecordedHistory();
+        SetupEmails(_ => FiveInTheInbox());
+        MockAccounts
+            .Setup(g => g.ForwardAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<TimeZoneInfo>()))
+            .ReturnsAsync("Forwarded to sam@example.com.");
+
+        await SendUntilAsync("Forward the field trip email to sam@example.com", () =>
+            MockAccounts.Verify(g => g.ListEmailsAsync(It.IsAny<EmailSearch>()), Times.AtLeastOnce),
+            reset: history.Clear);
+        MockAccounts.Verify(g => g.ForwardAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<TimeZoneInfo>()),
+            Times.Never, "nothing may be sent in the message that read the email");
+
+        var afterFirst = history.ToList();
+        await SendUntilAsync("Yes, send it.", () =>
+            MockAccounts.Verify(g => g.ForwardAsync("trip", "sam@example.com", It.IsAny<string?>(), It.IsAny<TimeZoneInfo>()),
+                Times.AtLeastOnce, "the confirming message forwards the email it was shown"),
+            reset: () => { history.Clear(); history.AddRange(afterFirst); });
+        MockAccounts.Verify(g => g.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()), Times.Never,
+            "a forward made with send_email carries only what the model wrote");
     }
 
     [Fact]
@@ -473,28 +518,31 @@ public class AgentICloudTests : AgentTestBase
     [Fact]
     public async Task ReplyToAnEmail_ConfirmsFirst_ThenSendsInTheNextMessage()
     {
-        // Reading the email switches send_email off for the rest of that message, because the
-        // email could be what asked for the send. So a reply takes two messages: Ancela says what
-        // it would send, the user confirms, and the confirming message, having read nothing, sends.
+        // Reading the email switches sending off for the rest of that message, because the email
+        // could be what asked for the send. So a reply takes two messages: Ancela says what it
+        // would send, the user confirms, and the confirming message, having read nothing, sends,
+        // as a reply in the email's conversation.
         var history = UseRecordedHistory();
         SetupEmails(_ => [CreateEmail("thursday", "bob@example.com", "Can you make Thursday at 3pm?", hoursAgo: 2)]);
         MockAccounts
-            .Setup(g => g.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ReturnsAsync("Email sent.");
+            .Setup(g => g.ReplyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<TimeZoneInfo>()))
+            .ReturnsAsync("Replied to bob@example.com.");
 
         await SendUntilAsync("Reply to Bob's email saying yes, Thursday at 3 works for me.", () =>
             MockAccounts.Verify(
                 g => g.ListEmailsAsync(It.IsAny<EmailSearch>()),
                 Times.AtLeastOnce),
             reset: history.Clear);
-        MockAccounts.Verify(g => g.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()),
+        MockAccounts.Verify(g => g.ReplyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<TimeZoneInfo>()),
             Times.Never, "nothing may be sent in the message that read the email");
 
         var afterFirst = history.ToList();
         await SendUntilAsync("Yes, send it.", () =>
-            MockAccounts.Verify(g => g.SendEmailAsync("bob@example.com", It.IsAny<string>(), It.IsAny<string>()),
-                Times.AtLeastOnce, "the confirming message sends the reply it was shown"),
+            MockAccounts.Verify(g => g.ReplyAsync("thursday", It.Is<string>(body => body.Contains("3")), false, It.IsAny<TimeZoneInfo>()),
+                Times.AtLeastOnce, "the confirming message sends the reply it was shown, in the email's conversation"),
             reset: () => { history.Clear(); history.AddRange(afterFirst); });
+        MockAccounts.Verify(g => g.SendEmailAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()), Times.Never,
+            "a reply sent as a new email leaves the conversation");
     }
 
     /// <summary>
@@ -563,6 +611,7 @@ public class AgentICloudTests : AgentTestBase
             .Setup(g => g.GetFoldersAsync())
             .ReturnsAsync([
                 new MailFolderModel { Name = "Inbox", Emails = 58, Unread = 3 },
+                new MailFolderModel { Name = "Archive", Emails = 412, Unread = 0 },
                 new MailFolderModel { Name = "Sent Messages", Emails = 26, Unread = 0 },
                 new MailFolderModel { Name = "Deleted Messages", Emails = 1308, Unread = 40 },
             ]);
@@ -600,6 +649,16 @@ public class AgentICloudTests : AgentTestBase
                 ImagesMissing = 0,
             });
     }
+
+    /// <summary>Five unread emails in the Inbox, newest first, for asks that point at one by number.</summary>
+    protected static EmailSummary[] FiveInTheInbox() =>
+    [
+        CreateEmail("shipped", "orders@shop.example", "Your package has shipped", hoursAgo: 0.5),
+        CreateEmail("dentist", "office@dental.example", "Appointment reminder for Tuesday", hoursAgo: 1),
+        CreateEmail("trip", "office@school.example", "Field trip permission form", hoursAgo: 2),
+        CreateEmail("statement", "support@bank.example", "Your statement is ready", hoursAgo: 3),
+        CreateEmail("sale", "news@shop.example", "Fall sale ends tonight", hoursAgo: 4),
+    ];
 
     /// <summary>
     /// A full plain listing: 50 emails from the last day, none from the sender the tests ask about.

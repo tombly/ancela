@@ -64,6 +64,8 @@ public static partial class ImapSearch
             terms.Add(SearchQuery.DeliveredBefore(before.UtcDateTime.Date.AddDays(2)));
         if (search.UnreadOnly)
             terms.Add(SearchQuery.NotSeen);
+        if (search.FlaggedOnly)
+            terms.Add(SearchQuery.Flagged);
 
         return terms.Count == 0 ? SearchQuery.All : terms.Aggregate((all, term) => all.And(term));
     }
