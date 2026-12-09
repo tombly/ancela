@@ -44,6 +44,19 @@ public class LoggingTests
     }
 
     [Fact]
+    public void EachSignIn_IsNotLogged_ButAFailedOneIs()
+    {
+        // About 25 lines for every token the managed identity fetched. The Azure SDKs log under
+        // their package names (Microsoft.Extensions.Azure's forwarder; MSAL's lines come through
+        // Azure.Identity's).
+        using var factory = AppLoggers();
+
+        factory.CreateLogger("Azure.Identity").IsEnabled(LogLevel.Information).Should().BeFalse();
+        factory.CreateLogger("Azure.Core").IsEnabled(LogLevel.Information).Should().BeFalse();
+        factory.CreateLogger("Azure.Identity").IsEnabled(LogLevel.Warning).Should().BeTrue();
+    }
+
+    [Fact]
     public void NothingIsWrittenToTheConsole()
     {
         // The Functions host keeps each line a function logs; a console copy doubled the logs,

@@ -28,5 +28,11 @@ public static class LoggingDefaults
         // executing and executed, request finished), half of what a webhook call wrote to Log
         // Analytics; the Functions host logs each invocation anyway. A flood of forged webhook
         // calls is billed by the gigabyte of logs it makes (2026-12-06).
-        .AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+        .AddFilter("Microsoft.AspNetCore", LogLevel.Warning)
+        // The Azure SDKs log each sign-in step at Information: every token the managed identity
+        // fetches (for Cosmos, Service Bus, the Key Vault) wrote about 25 lines, MSAL's under
+        // Azure.Identity and the token request's under Azure.Core. They were 208 of the 715 KB
+        // logged in the 30 hours to 2026-12-09, three lines in four of the app's own. A failed
+        // sign-in still shows: those are warnings and errors.
+        .AddFilter("Azure", LogLevel.Warning);
 }
