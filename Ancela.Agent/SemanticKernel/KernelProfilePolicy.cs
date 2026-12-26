@@ -117,6 +117,9 @@ public static class KernelProfilePolicy
     /// <summary>True if <paramref name="functionName"/> reads the one email its emailId argument names.</summary>
     public static bool ReadsOneEmail(string functionName) => Of(functionName).Email == OneEmail.Reads;
 
+    /// <summary>True if the user confirms each call to <paramref name="functionName"/> before it runs.</summary>
+    public static bool NeedsConfirmation(string functionName) => Of(functionName).Confirm;
+
     /// <summary>
     /// True if, in <paramref name="profile"/>, <paramref name="functionName"/> may act only on an email
     /// the same run has read, with no read of it failing. Applies to the email changes when no person

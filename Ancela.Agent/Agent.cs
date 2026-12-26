@@ -29,13 +29,14 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
             inbound = await ProcessInboundMediaAsync(message, media, userPhoneNumber, agentPhoneNumber);
         var (historyMessage, images) = inbound;
 
-        var (response, heldNote) = await InvokeModel(historyMessage, images, userPhoneNumber, agentPhoneNumber, user);
+        var (response, heldNote, heldCalls) = await InvokeModel(historyMessage, images, userPhoneNumber, agentPhoneNumber, user);
         using (MessageTimings.Measure("save"))
         {
             await _historyService.CreateHistoryEntryAsync(agentPhoneNumber, userPhoneNumber, historyMessage, MessageType.User);
-            // The note goes only into history, never to the user. See HeldActionNote.
+            // The note goes only into history, never to the user. See HeldActionNote. The held calls
+            // are what the next message may make once the user confirms (ConfirmationLog).
             await _historyService.CreateHistoryEntryAsync(agentPhoneNumber, userPhoneNumber,
-                heldNote is null ? response : $"{response}\n\n{heldNote}", MessageType.Agent);
+                heldNote is null ? response : $"{response}\n\n{heldNote}", MessageType.Agent, heldCalls);
         }
         return response;
     }
@@ -61,6 +62,28 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
 
     private static string? HeldActionNote(Kernel kernel)
     {
+        var notes = new[] { SwitchedOffNote(kernel), AwaitingConfirmationNote(kernel) }.OfType<string>().ToArray();
+        return notes.Length == 0 ? null : $"{HeldNotePrefix} {string.Join(" ", notes)})";
+    }
+
+    /// <summary>
+    /// For the calls held for the user to confirm (<see cref="ConfirmationLog"/>). The guard lets the
+    /// next message make only those calls as they were held, so the note gives them in full.
+    /// </summary>
+    private static string? AwaitingConfirmationNote(Kernel kernel)
+    {
+        var held = KernelData.Confirmations(kernel).Held;
+        if (held.Count == 0)
+            return null;
+
+        var one = held.Count == 1;
+        return $"The user was asked to confirm {(one ? "this call" : "these calls")}: {string.Join(" and ", held)}. If they "
+            + $"confirm, make {(one ? "it" : "them")} exactly as shown. If they change something, make the changed call, "
+            + "which is put to them again first.";
+    }
+
+    private static string? SwitchedOffNote(Kernel kernel)
+    {
         if (!kernel.Data.TryGetValue("untrustedContent", out var value) || value is not UntrustedContentLog log)
             return null;
 
@@ -77,12 +100,12 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
         // The held calls themselves, ids included: a reply or forward names its email by id, which
         // the reply to the user doesn't show, and without it the confirming message listed the
         // emails again to find it, which switched the call off again (2026-12-07).
-        return $"{HeldNotePrefix} {string.Join(", ", switchedOff)} was switched off for this "
+        return $"{string.Join(", ", switchedOff)} was switched off for this "
             + $"message because it had read {read}. The held {(log.HeldCalls.Count == 1 ? "call was" : "calls were")} "
             + $"{string.Join(" and ", log.HeldCalls)}. If the user confirms, make "
             + $"{(log.HeldCalls.Count == 1 ? "it" : "them")} as shown, changing only what the user changes, "
             + "without reading email, calendar, the web or to-dos, facts and project entries first. Reading any of "
-            + "them switches it off again.)";
+            + "them switches it off again.";
     }
 
     public virtual async Task<string> Onboard(string message, string userPhoneNumber, string agentPhoneNumber, Media[] media)
@@ -176,7 +199,7 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
         return result.ToString().Trim();
     }
 
-    private async Task<(string Response, string? HeldNote)> InvokeModel(string message, IReadOnlyList<MediaItem> images, string userPhoneNumber, string agentPhoneNumber, UserProfile user)
+    private async Task<(string Response, string? HeldNote, IReadOnlyList<string> HeldCalls)> InvokeModel(string message, IReadOnlyList<MediaItem> images, string userPhoneNumber, string agentPhoneNumber, UserProfile user)
     {
         // Reading history and projects and building the kernel, up to the model's first request.
         var prepare = MessageTimings.Measure("prepare");
@@ -422,9 +445,13 @@ public class Agent(IKernelFactory _kernelFactory, IChatCompletionService _chatCo
         // For tools that work in the user's local date: an email's Sent line, and get_todos' days
         // until due, which the autonomous profiles set too.
         kernel.Data["userTimeZone"] = user.TimeZone;
+        // The calls the reply before this message held for the user to confirm: this message, the
+        // one the user answers in, may make them as they were shown, and no other (ConfirmationLog).
+        kernel.Data["confirmations"] = new ConfirmationLog(
+            historyEntries.LastOrDefault() is { MessageType: MessageType.Agent, HeldCalls: { } held } ? held : []);
         prepare.Dispose();
         var response = await InvokeKernelAsync(chatHistory, kernel, agentPhoneNumber, userPhoneNumber, grants);
-        return (response, HeldActionNote(kernel));
+        return (response, HeldActionNote(kernel), KernelData.Confirmations(kernel).Held);
     }
 
     /// <summary>

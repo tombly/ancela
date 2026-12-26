@@ -22,6 +22,10 @@ namespace Ancela.Agent;
 /// instead, and the next message from a note Agent adds to history.</item>
 /// <item>In an autonomous run, mark_email_read and trash_email only on an email the run has read
 /// without an error (<see cref="KernelProfilePolicy.NeedsSuccessfulRead"/>).</item>
+/// <item>For a tool the user confirms call by call (<see cref="KernelProfilePolicy.NeedsConfirmation"/>),
+/// only the call the reply before this message held; any other call is held, with a result saying
+/// what to show the user, and Agent keeps it on the reply for the confirming message
+/// (<see cref="ConfirmationLog"/>).</item>
 /// </list>
 /// </summary>
 public class AutonomousToolGuardFilter(ILogger<AutonomousToolGuardFilter> _logger) : IFunctionInvocationFilter
@@ -34,6 +38,9 @@ public class AutonomousToolGuardFilter(ILogger<AutonomousToolGuardFilter> _logge
 
     // And for a function the user's grants don't include (for the owner, never).
     public const string NotGrantedDenialMarker = "isn't available to this user: the owner hasn't granted it";
+
+    // What a held call's result says, for a function the user confirms call by call. Not a denial.
+    public const string AwaitingConfirmationMarker = "waits for the user to confirm each call";
 
     private static readonly IReadOnlySet<ToolGrant> NoGrants = new HashSet<ToolGrant>();
 
@@ -116,6 +123,26 @@ public class AutonomousToolGuardFilter(ILogger<AutonomousToolGuardFilter> _logge
                 $"Function '{context.Function.Name}' in the {profile} profile {UnreadEmailDenialMarker}. Nothing " +
                 "was done. Read the email first (read_email, or read_attachment for a report attached to it), " +
                 "and if reading it failed, leave it as it is.");
+        }
+
+        // A tool the user confirms call by call runs only the call the reply before this message
+        // held and showed them; any other is held now. A result rather than an error, since nothing
+        // failed: check_anomalies counts a guard's refusals and tool errors, and this is neither.
+        if (KernelProfilePolicy.NeedsConfirmation(context.Function.Name))
+        {
+            var confirmations = KernelData.Confirmations(context.Kernel);
+            var call = ConfirmationLog.Call(context.Function, context.Arguments);
+            if (!confirmations.TryUse(call))
+            {
+                _logger.LogInformation("AutonomousToolGuardFilter: held {Function} for the user to confirm.", context.Function.Name);
+                confirmations.Hold(call);
+                context.Result = new FunctionResult(context.Function,
+                    $"Not done yet: {context.Function.Name} {AwaitingConfirmationMarker}. The call was {call}. Tell " +
+                    "the user exactly what you would do, with these details, and ask them to confirm. When they " +
+                    "confirm in their next message, make this same call. If they change something, make the " +
+                    "changed call, which is put to them again first.");
+                return;
+            }
         }
 
         // Recorded before the read runs, so a read that fails partway still counts.

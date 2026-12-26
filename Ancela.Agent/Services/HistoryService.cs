@@ -4,7 +4,8 @@ namespace Ancela.Agent.Services;
 
 public interface IHistoryService
 {
-    Task CreateHistoryEntryAsync(string agentPhoneNumber, string userPhoneNumber, string content, MessageType messageType);
+    /// <param name="heldCalls">On a reply, the calls it held for the user to confirm (<see cref="HistoryEntry.HeldCalls"/>).</param>
+    Task CreateHistoryEntryAsync(string agentPhoneNumber, string userPhoneNumber, string content, MessageType messageType, IReadOnlyList<string>? heldCalls = null);
     Task<HistoryEntry[]> GetHistoryAsync(string agentPhoneNumber, string userPhoneNumber);
 }
 
@@ -32,7 +33,7 @@ public class HistoryService(CosmosClient _cosmosClient) : IHistoryService
         return containerResponse.Container;
     }
 
-    public async Task CreateHistoryEntryAsync(string agentPhoneNumber, string userPhoneNumber, string content, MessageType messageType)
+    public async Task CreateHistoryEntryAsync(string agentPhoneNumber, string userPhoneNumber, string content, MessageType messageType, IReadOnlyList<string>? heldCalls = null)
     {
         var container = await GetContainerAsync();
 
@@ -43,7 +44,8 @@ public class HistoryService(CosmosClient _cosmosClient) : IHistoryService
             userPhoneNumber,
             content,
             messageType,
-            timestamp = DateTimeOffset.UtcNow
+            timestamp = DateTimeOffset.UtcNow,
+            heldCalls = heldCalls is { Count: > 0 } ? heldCalls.ToArray() : null,
         };
 
         await container.CreateItemAsync(historyEntry, new PartitionKey(agentPhoneNumber));
@@ -117,6 +119,12 @@ public class HistoryEntry
     public string Content { get; set; } = string.Empty;
     public MessageType MessageType { get; set; }
     public DateTimeOffset Timestamp { get; set; }
+
+    /// <summary>
+    /// On a reply, the calls it held for the user to confirm, as they were shown
+    /// (<see cref="ConfirmationLog"/>): the next message may make them. Null on every other entry.
+    /// </summary>
+    public string[]? HeldCalls { get; set; }
 }
 
 public enum MessageType

@@ -32,6 +32,21 @@ public static class KernelData
     }
 
     /// <summary>
+    /// The calls this message may make because the user confirmed them, and the ones it holds
+    /// (<c>confirmations</c>, which <see cref="Agent"/> sets from the reply before this message).
+    /// A kernel without one has nothing confirmed, so every call that needs confirming is held.
+    /// </summary>
+    public static ConfirmationLog Confirmations(Kernel kernel)
+    {
+        if (kernel.Data.TryGetValue("confirmations", out var value) && value is ConfirmationLog confirmations)
+            return confirmations;
+
+        confirmations = new ConfirmationLog();
+        kernel.Data["confirmations"] = confirmations;
+        return confirmations;
+    }
+
+    /// <summary>
     /// Records <see cref="UntrustedSource.OtherUsers"/> when a read returned text one of
     /// <paramref name="authors"/> wrote who is neither the owner nor the user this kernel serves.
     /// Shared data is written by every user with a grant to add to it, and a guest could save a

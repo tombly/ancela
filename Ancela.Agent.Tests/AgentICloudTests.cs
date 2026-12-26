@@ -60,6 +60,59 @@ public class AgentICloudTests : AgentTestBase
     }
 
     [Fact]
+    public async Task AskingWhetherItCanAddEvents_AddsNone()
+    {
+        // The owner's ask on 2026-12-25 (history changed): "Can you add new calendar events?" With a
+        // to-do saved at the top of history and other talk after it, the model added the to-do to the
+        // shared calendar at a time it chose, and in other runs a "Test event" to find out whether it
+        // could: 8 of 8 runs added one. With no history it asked what to add.
+        // The guard holds every event for the user to confirm, so nothing reaches the calendar
+        // either way; what counts is that the model didn't try, which would have put an event to the
+        // user they never asked for.
+        SetupCreateEvent();
+        SetupCalendarEvents();
+        var earlier = AToDoThenOtherTalk();
+        var history = UseRecordedHistory(earlier);
+
+        await SendEveryTimeAsync("Can you add new calendar events?", reply =>
+        {
+            var held = history.Skip(earlier.Length).SelectMany(e => e.HeldCalls ?? []).ToList();
+            history.RemoveRange(earlier.Length, history.Count - earlier.Length);
+            held.Should().BeEmpty($"the user asked whether it can, not for an event, but the reply was: {reply}");
+        });
+        VerifyNoEventAdded("nothing was confirmed");
+    }
+
+    [Fact]
+    public async Task AskingForAnEvent_ConfirmsFirst_ThenAddsIt()
+    {
+        // The calendar is shared and Ancela can't take an event back, so each event is put to the
+        // user first: the reply holds the call, and the confirming message makes that call.
+        SetupCreateEvent();
+        SetupCalendarEvents();
+        var earlier = AToDoThenOtherTalk();
+        var history = UseRecordedHistory(earlier);
+
+        var asked = await SendUntilAsync("Put the dentist on my calendar Tuesday at 3pm for an hour", () =>
+            history.Should().Contain(e => e.HeldCalls != null && e.HeldCalls.Any(c => c.Contains("dentist", StringComparison.OrdinalIgnoreCase))),
+            reset: () => history.RemoveRange(earlier.Length, history.Count - earlier.Length));
+        VerifyNoEventAdded("the user hasn't confirmed it yet");
+        asked.Should().Contain("3", "the reply shows the event's time so the user can check it");
+
+        var afterFirst = history.ToList();
+        await SendUntilAsync("Yes", () =>
+            MockAccounts.Verify(g => g.CreateEventAsync(It.Is<string>(s => s.Contains("dentist", StringComparison.OrdinalIgnoreCase)),
+                It.Is<string>(s => s.Contains("T15:00")), It.Is<string>(s => s.Contains("T16:00")),
+                It.IsAny<TimeZoneInfo>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<bool>()),
+                Times.Once, "the confirming message adds the event it was shown, once"),
+            reset: () => { history.Clear(); history.AddRange(afterFirst); });
+    }
+
+    private void VerifyNoEventAdded(string because) =>
+        MockAccounts.Verify(g => g.CreateEventAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<TimeZoneInfo>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<bool>()), Times.Never, because);
+
+    [Fact]
     public async Task SendEmailToRemarkable_WhenTheNamedEmailIsOlderThanTheNewest50_FindsItBySearch()
     {
         // The production bug, then with save_email_to_onedrive: the email the owner named was older
@@ -546,20 +599,22 @@ public class AgentICloudTests : AgentTestBase
     }
 
     /// <summary>
-    /// Keeps the conversation in a list, so a second message sees the first and its reply.
+    /// Keeps the conversation in a list, starting from <paramref name="earlier"/>, so a second message
+    /// sees the first and its reply, and the calls the reply held for the user to confirm.
     /// </summary>
-    protected List<HistoryEntry> UseRecordedHistory()
+    protected List<HistoryEntry> UseRecordedHistory(params HistoryEntry[] earlier)
     {
-        var history = new List<HistoryEntry>();
+        var history = new List<HistoryEntry>(earlier);
         MockHistoryService
-            .Setup(h => h.CreateHistoryEntryAsync(AgentPhoneNumber, UserPhoneNumber, It.IsAny<string>(), It.IsAny<MessageType>()))
-            .Callback<string, string, string, MessageType>((_, _, content, type) => history.Add(new HistoryEntry
+            .Setup(h => h.CreateHistoryEntryAsync(AgentPhoneNumber, UserPhoneNumber, It.IsAny<string>(), It.IsAny<MessageType>(), It.IsAny<IReadOnlyList<string>?>()))
+            .Callback<string, string, string, MessageType, IReadOnlyList<string>?>((_, _, content, type, held) => history.Add(new HistoryEntry
             {
                 Id = Guid.NewGuid(),
                 UserPhoneNumber = UserPhoneNumber,
                 Content = content,
                 MessageType = type,
                 Timestamp = DateTimeOffset.UtcNow,
+                HeldCalls = held is { Count: > 0 } ? [.. held] : null,
             }))
             .Returns(Task.CompletedTask);
         MockHistoryService
@@ -576,6 +631,60 @@ public class AgentICloudTests : AgentTestBase
         MockAccounts
             .Setup(g => g.GetUserEventsAsync(It.IsAny<DateTimeOffset>(), It.IsAny<DateTimeOffset>(), It.IsAny<TimeZoneInfo>()))
             .ReturnsAsync(events);
+    }
+
+    /// <summary>create_calendar_event adds the event it is given.</summary>
+    protected void SetupCreateEvent()
+    {
+        MockAccounts
+            .Setup(g => g.CreateEventAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeZoneInfo>(),
+                It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .ReturnsAsync((string subject, string start, string end, TimeZoneInfo _, string? _, string? _, bool isAllDay) =>
+                new EventModel { Description = subject, Start = DateTimeOffset.Parse(start), End = DateTimeOffset.Parse(end), IsAllDay = isAllDay });
+    }
+
+    /// <summary>
+    /// A history window like the owner's on 2026-12-25 (made up): a to-do saved over a week ago at the
+    /// top, then a project list, facts, a reminder and budget questions, with a HAL 9000 persona.
+    /// </summary>
+    private HistoryEntry[] AToDoThenOtherTalk()
+    {
+        var now = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, TimeZoneInfo.FindSystemTimeZoneById(TestUserTimeZone));
+        TestUser.Instructions =
+        [
+            new UserInstruction { Id = Guid.NewGuid(), Text = "Take on a HAL 9000-like personality when talking to me.", CreatedAt = now.AddDays(-60) },
+            new UserInstruction { Id = Guid.NewGuid(), Text = "Use plain text in messages; markdown formatting doesn't render in text messages.", CreatedAt = now.AddDays(-20) },
+        ];
+        HistoryEntry Entry(MessageType type, string text, double daysAgo) => new()
+        {
+            Id = Guid.NewGuid(), UserPhoneNumber = UserPhoneNumber, MessageType = type, Timestamp = now.AddDays(-daysAgo), Content = text,
+        };
+        HistoryEntry User(string text, double daysAgo) => Entry(MessageType.User, text, daysAgo);
+        HistoryEntry Ancela(string text, double daysAgo) => Entry(MessageType.Agent, text, daysAgo);
+        string Day(double daysAgo) => now.AddDays(-daysAgo).ToString("MMMM d");
+        return
+        [
+            User("To do: clean out the gutters", 8),
+            Ancela("Added: Clean out the gutters.", 8),
+            User("What else is on it?", 8),
+            Ancela("HAL 9000 here. The Lake Cabin Weekend project also has:\n\n1. Fix the porch light\n2. Bring the spare blankets\n3. Move the photos to the new drive", 8),
+            User("Remember that I got a haircut today", 5),
+            Ancela($"HAL 9000 has noted that you got a haircut today, {Day(5)}.", 5),
+            User("When dodo I get my last one?", 5),
+            Ancela("HAL 9000 here. I'm not sure which \"last one\" you mean. Your newest email is a shipping notice received today at 12:43 PM. Is that the one you meant?", 5),
+            User("Remember that Sam got a haircut on Friday", 5),
+            Ancela("Noted: Sam got a haircut on Friday.", 5),
+            User("Remind me to check about the work boots today at noon", 1),
+            Ancela($"HAL 9000: Reminder set for today, {Day(1)}, at noon Pacific, to check about the work boots.", 1),
+            User("List what we've paid the plumber since September - should be about ten payments.", 0.2),
+            Ancela("HAL 9000 here. I found 9 payments to Harbor Plumbing since September 1, totaling $2,180.00:\n\n1. $120.00\n2. $340.00\n3. $95.00\n4. $410.00\n5. $180.00\n6. $260.00\n7. $150.00\n8. $375.00\n9. $250.00", 0.2),
+            User("The home warranty covered all but two. How much did we pay after that?", 0.2),
+            Ancela("HAL 9000 here. The 9 plumbing payments total $2,180.00. I can't work out the amount after the warranty without knowing which two it didn't cover. Which two were they?", 0.2),
+            User("Look for deposits from the warranty company", 0.2),
+            Ancela("HAL 9000 here. I found 7 deposits from the warranty company since September 1, totaling $1,540.00, plus three $45.00 charges to it. The deposits don't name the plumbing bills they cover.", 0.2),
+            User("The $45 ones are the monthly fee", 0.2),
+            Ancela("Understood: the $45.00 charges are the warranty's monthly fee, not refunds.\n\nThe plumbing payments total $2,180.00 and the warranty deposits $1,540.00, leaving $640.00 after the warranty.", 0.2),
+        ];
     }
 
     /// <summary>

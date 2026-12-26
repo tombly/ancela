@@ -23,6 +23,12 @@ public sealed class ToolAttribute : Attribute
 
     /// <summary>Whether it reads or changes the one email its emailId argument names.</summary>
     public OneEmail Email { get; set; }
+
+    /// <summary>
+    /// Whether the user confirms each call before it runs: the guard holds the call, the reply shows
+    /// it, and the next message may make that call (<see cref="ConfirmationLog"/>).
+    /// </summary>
+    public bool Confirm { get; set; }
 }
 
 /// <summary>
