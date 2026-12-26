@@ -25,9 +25,19 @@ public class ICloudPlugin(ICalendarClient calendarClient, IMailClient mailClient
         return await calendarClient.GetUserEventsAsync(start, end, KernelData.UserTimeZone(kernel));
     }
 
+    // Asked "Can you add new calendar events?" with other talk in history, the model added an event
+    // to find out, 8 runs in 8: a to-do from history at a time it chose, or a "Test event"
+    // (2026-12-25; AgentICloudTests.AskingWhetherItCanAddEvents_AddsNone). It asked whether it could
+    // send an email or a text, and asked what to add with no history. Saying that the calendar is
+    // shared and an event can't be taken back left 6 in 8; saying also to add only an event asked
+    // for, 0 in 8, and "put the dentist on Tuesday at 3" still added it. The user also confirms each
+    // event first (Confirm): it lands on a calendar others see, and Ancela can't take it back, so a
+    // wrong day, a time the model chose or a misread request costs the owner a cleanup.
     [KernelFunction("create_calendar_event")]
-    [Tool]
-    [Description("Creates a new calendar event for the user with the specified details.")]
+    [Tool(Confirm = true)]
+    [Description("Adds an event to the user's calendar. The calendar is shared, so everyone on it sees the event "
+        + "as soon as it is added, and you can't change or remove it afterwards. Add only an event the user has asked "
+        + "you to add; asked whether you can, say yes and ask what to add, without calling this.")]
     public async Task<EventModel> CreateCalendarEventAsync(
          Kernel kernel,
          [Description("The subject or title of the event.")]

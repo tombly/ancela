@@ -542,7 +542,6 @@ public class SecurityTests
 
     [Theory]
     [InlineData("get_recent_emails", "send_email_to_remarkable")]  // sends only to the owner's tablet
-    [InlineData("get_recent_emails", "create_calendar_event")]   // no attendees, so no invitation goes out
     [InlineData("get_recent_emails", "get_recent_emails")]
     [InlineData("get_recent_emails", "read_email")]
     [InlineData("read_attachment", "lookup_ip")]                 // the registries are the only place it goes

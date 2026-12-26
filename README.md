@@ -13,7 +13,7 @@ across the real-world services it's connected to.
 
 You interact entirely over SMS. Under the hood the assistant has a set of capabilities:
 
-- **Calendar & email** — read your calendar, create events, read your inbox (text attachments too, such as a CSV export or a DMARC report), mark emails read and move them to the trash, and send mail (all iCloud's, over IMAP, SMTP and CalDAV).
+- **Calendar & email** — read your calendar, create events (each once you confirm it), read your inbox (text attachments too, such as a CSV export or a DMARC report), mark emails read and move them to the trash, and send mail (all iCloud's, over IMAP, SMTP and CalDAV).
 - **Contacts** — look up people's details from your address book.
 - **Money** — check account balances and recent transactions (via YNAB).
 - **Memory** — remember facts about you and keep a shared list of to-dos. It also keeps instructions for how to behave with you from now on (a persona, what to call you, a preference).
@@ -191,7 +191,10 @@ addresses Ancela looks up after reading email never reach a server an outsider r
 enforces this in code. Ancela says what it was about to do, and the user confirms in their
 next message, which starts with nothing read, so replying to an email takes two texts.
 Sending an email to the reMarkable, marking one read, moving one to Deleted Items and creating a calendar event stay
-on, since they touch only the owner's own tablet, mailbox and calendar. Images an email links to are downloaded, for a PDF
+on, since they touch only the owner's own tablet, mailbox and calendar. A calendar event waits for the owner's yes every
+time, whatever the message read: it goes on a calendar others share, Ancela can't change or remove it afterwards, and on
+2026-12-25 asking whether Ancela could add events got one added. Ancela shows the event, and the next message may add
+that event and no other; a changed detail is shown again first. Images an email links to are downloaded, for a PDF
 of it, only when the owner says yes, since downloading them tells the sender the email was
 opened; the download goes only to public addresses, so a planted link can't reach anything
 inside Azure. This doesn't cover everything: text from a read

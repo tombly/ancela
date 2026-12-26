@@ -105,11 +105,11 @@ public class AgentMediaTests
         var history = new Mock<IHistoryService>();
         history.Setup(h => h.GetHistoryAsync(It.IsAny<string>(), It.IsAny<string>())).ReturnsAsync([]);
         history
-            .Setup(h => h.CreateHistoryEntryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), MessageType.User))
-            .Callback<string, string, string, MessageType>((_, _, content, _) => stored.Value = content)
+            .Setup(h => h.CreateHistoryEntryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), MessageType.User, It.IsAny<IReadOnlyList<string>?>()))
+            .Callback<string, string, string, MessageType, IReadOnlyList<string>?>((_, _, content, _, _) => stored.Value = content)
             .Returns(Task.CompletedTask);
         history
-            .Setup(h => h.CreateHistoryEntryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), MessageType.Agent))
+            .Setup(h => h.CreateHistoryEntryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), MessageType.Agent, It.IsAny<IReadOnlyList<string>?>()))
             .Returns(Task.CompletedTask);
         return (history, stored);
     }
